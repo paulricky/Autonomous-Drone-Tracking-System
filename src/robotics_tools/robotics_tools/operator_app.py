@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 from pathlib import Path
 import queue
 import shlex
@@ -13,8 +14,9 @@ import time
 import cv2
 import numpy as np
 
-from robotics_tools.perception.calibration_session import CaptureSettings
+from robotics_tools.perception.calibration_session import CaptureSettings, validate_acquisition_settings
 from robotics_tools.operations import EVIDENCE_FIELDS, EVIDENCE_KINDS, MODES
+from robotics_tools.operator_service import IMAGE_VIEWS
 
 
 class RemoteMaintenance:
@@ -117,8 +119,11 @@ class OperatorApplication:
         from tkinter import ttk
         self.tk, self.ttk = tk, ttk
         self.root = tk.Tk()
+        self.closed = False
+        self.full_width_labels = []
         self.root.title('Drone operator — output requires native commissioning and authorization')
-        self.root.geometry('1240x900')
+        self.root.geometry(f'{min(1240, self.root.winfo_screenwidth()-40)}x{min(850, self.root.winfo_screenheight()-80)}')
+        self.root.minsize(960, 620)
         self.args, self.connection = args, connection
         self.context, self.worker_target = context, worker_target
         self.worker = None
@@ -130,20 +135,37 @@ class OperatorApplication:
         self.displayed_text = {}
         self.last_frame = 0
         self.latest_sample = None
+        self.webcam_frame = None
+        self.last_webcam_render = 0
         self.worker_status = {}
         self.pair_ids = []
         self.last_dataset_signature = None
         self.inspecting_pair = False
         self.depth_result = None
         self.last_diagnostic_received = None
+        self.last_dashboard_received = None
+        self.active_monitor_selection = None
+        self.dashboard_view = tk.StringVar(value='raw')
+        self.diagnostic_view = 'none'
+        self.operation_started = None
+        self.event_rows = []
+        self.last_event_state = {}
+        self.emergency_observed = False
+        self.last_fault_report = ''
+        self.last_dashboard_update = 0
         self.critical = tk.StringVar(value='Disconnected. Arming state, actuator inhibition and localization are UNAVAILABLE.')
         self.notice = tk.StringVar(value='Startup never arms. Use Connection to initialize maintenance; flight authorization uses S separately.')
-        ttk.Label(self.root, textvariable=self.critical, foreground='#ae1900', wraplength=1210, font=('', 12, 'bold')).pack(fill='x', padx=8, pady=6)
+        self.critical_label = ttk.Label(self.root, textvariable=self.critical, foreground='#ae1900', wraplength=1210, font=('', 12, 'bold'))
+        self.critical_label.pack(fill='x', padx=8, pady=6)
         controls = ttk.Frame(self.root)
         controls.pack(fill='x', padx=8)
+        self.control_buttons = {}
         for label, command in [('S Session', 'ENABLE'), ('A Arm', 'ARM'), ('T Takeoff', 'TAKEOFF'), ('Space Hold', 'HOLD'), ('L Land', 'LAND'), ('E Emergency latch', 'EMERGENCY'), ('D Grounded disarm', 'DISARM'), ('Q Safe quit', 'QUIT')]:
-            ttk.Button(controls, text=label, command=lambda c=command: self.flight(c)).pack(side='left', padx=2)
-        ttk.Label(self.root, textvariable=self.notice, wraplength=1210).pack(fill='x', padx=8, pady=5)
+            button = ttk.Button(controls, text=label, command=lambda c=command: self.flight(c))
+            button.pack(side='left', padx=2)
+            self.control_buttons[command] = button
+        self.notice_label = ttk.Label(self.root, textvariable=self.notice, wraplength=1210)
+        self.notice_label.pack(fill='x', padx=8, pady=5)
         self.tabs = ttk.Notebook(self.root)
         self.tabs.pack(fill='both', expand=True)
         self.pages = {}
@@ -169,8 +191,9 @@ class OperatorApplication:
         self.sessions_page()
         self.root.protocol('WM_DELETE_WINDOW', lambda: self.flight('QUIT'))
         self.root.bind('<KeyPress>', self.keyboard)
+        self.root.bind('<Configure>', self.resize_monitor)
         self.tabs.bind('<<NotebookTabChanged>>', self.tab_changed)
-        self.root.after(50, self.tick)
+        self.tick_id = self.root.after(50, self.tick)
 
     def entry(self, parent, row, label, default, width=55):
         self.ttk.Label(parent, text=label).grid(row=row, column=0, sticky='w', padx=5, pady=2)
@@ -199,8 +222,11 @@ class OperatorApplication:
     def call(self, command, callback=None, **values):
         try:
             request = self.maintenance.request(command, **values)
-            if callback:
-                self.callbacks[request] = callback
+            if callback is None:
+                callback = (lambda _: None) if command == 'view' else (
+                    lambda _: self.notice.set(f'Maintenance: {command} acknowledged. Results appear below; aircraft state requires controller telemetry.'))
+            self.callbacks[request] = callback
+            return request
         except (ValueError, queue.Full) as error:
             self.notice.set(str(error))
 
@@ -230,14 +256,18 @@ class OperatorApplication:
         try:
             self.maintenance.connect(self.ssh.get(), self.container.get(), self.config_target.get())
             self.callbacks.clear()
-            self.call('hello', lambda result: self.show(self.connection_text, result))
+            self.active_monitor_selection = None
+            def initialized(result):
+                self.show(self.connection_text, result)
+                self.select_visible_products()
+            self.call('hello', initialized)
             self.notice.set('Connecting authenticated SSH maintenance; no flight session enabled')
         except (ValueError, OSError) as error:
             self.notice.set(str(error))
 
     def preview_lifecycle(self, start):
         try:
-            settings = self.capture_settings() if start is True else None
+            settings = self.acquisition_settings() if start is True else None
             destination = self.ssh.get()
             if not destination or destination.startswith('-') or any(c.isspace() for c in destination):
                 raise ValueError('Enter SSH user@Pi-host')
@@ -246,7 +276,7 @@ class OperatorApplication:
                 repository = '${HOME}/' + shlex.quote(repository[2:])
             else:
                 repository = shlex.quote(repository)
-            args = ['bash', 'scripts/pi_deploy.sh', 'perception'] if start == 'perception' else ['bash', 'scripts/pi_deploy.sh', 'preview', str(settings.width), str(settings.height), str(settings.fps), settings.pixel_format] if start else ['bash', 'scripts/pi_deploy.sh', 'preview-stop']
+            args = ['bash', 'scripts/pi_deploy.sh', 'perception'] if start == 'perception' else ['bash', 'scripts/pi_deploy.sh', 'preview', str(settings['width']), str(settings['height']), str(settings['fps']), settings['pixel_format']] if start else ['bash', 'scripts/pi_deploy.sh', 'preview-stop']
             identities = ['LEFT_CAMERA_DEVICE='+self.capture_values['left_camera_id'].get(), 'RIGHT_CAMERA_DEVICE='+self.capture_values['right_camera_id'].get()] if start else []
             command = 'cd ' + repository + ' && ' + shlex.join(['env', *identities, *args])
             self.notice.set('Starting acquisition-only preview…' if start else 'Stopping acquisition-only preview…')
@@ -273,24 +303,106 @@ class OperatorApplication:
 
     def dashboard_page(self):
         page = self.pages['Flight dashboard']
-        self.webcam = self.ttk.Label(page, text='Webcam stopped. Diagnostics/calibration are available without a pointing reference.')
-        self.webcam.pack()
+        metrics = self.ttk.Frame(page)
+        metrics.pack(fill='x', padx=4)
+        self.telemetry = {}
+        self.telemetry_labels = {}
+        for index, title in enumerate(('Connection', 'Mode', 'Authorization', 'Armed', 'Actuator output', 'Battery / UPS',
+                                       'Altitude (map Z)', 'Speed', 'Heading (map yaw)', 'UDP round trip', 'Telemetry age', 'Operation elapsed')):
+            tile = self.ttk.Frame(metrics, padding=3)
+            tile.grid(row=index//6, column=index%6, sticky='nsew')
+            metrics.columnconfigure(index%6, weight=1, uniform='telemetry')
+            self.ttk.Label(tile, text=title, font=('', 9)).pack(anchor='w')
+            value = self.tk.StringVar(value='Unavailable')
+            label = self.ttk.Label(tile, textvariable=value, font=('', 11, 'bold'))
+            label.pack(anchor='w')
+            self.telemetry[title], self.telemetry_labels[title] = value, label
+        self.monitor = self.ttk.Frame(page)
+        self.monitor.pack(fill='both', expand=True, padx=4)
+        self.monitor.columnconfigure(0, weight=1, uniform='monitor')
+        self.monitor.columnconfigure(1, weight=1, uniform='monitor')
+        webcam_panel, webcam_images = self.image_panel(self.monitor, 'Operator webcam / pointing intent', count=1)
+        webcam_panel.grid(row=0, column=0, sticky='nsew', padx=(0, 3), pady=2)
+        self.webcam = webcam_images[0]
+        self.tracking_status = self.tk.StringVar(value='Webcam stopped • pointing unavailable')
+        self.tracking_label = self.ttk.Label(webcam_panel, textvariable=self.tracking_status, wraplength=540)
+        self.tracking_label.pack(fill='x')
+        forward = self.ttk.LabelFrame(self.monitor, text='Forward perception — read only')
+        forward.grid(row=0, column=1, sticky='nsew', pady=2)
+        selection = self.ttk.Combobox(forward, textvariable=self.dashboard_view,
+            values=('raw', 'rectified', 'depth', 'disparity', 'none'), state='readonly', width=14)
+        selection.pack(anchor='w')
+        selection.bind('<<ComboboxSelected>>', lambda _: self.select_visible_products())
+        _, self.forward_images = self.image_panel(forward, '', framed=False)
+        self.forward_status = self.tk.StringVar(value='Maintenance stream unavailable')
+        self.forward_label = self.ttk.Label(forward, textvariable=self.forward_status, wraplength=540)
+        self.forward_label.pack(fill='x')
+        spatial = self.ttk.LabelFrame(self.monitor, text='Map XY / estimated pose / planned trajectory')
+        spatial.grid(row=1, column=0, sticky='nsew', padx=(0, 3), pady=2)
+        self.dashboard_spatial = self.spatial_panel(spatial, height=170)
+        health = self.ttk.LabelFrame(self.monitor, text='Health / recovery / observed events')
+        health.grid(row=1, column=1, sticky='nsew', pady=2)
+        self.health_status = self.tk.StringVar(value='Camera / perception / localization / controller: unavailable')
+        self.health_label = self.ttk.Label(health, textvariable=self.health_status, wraplength=540, justify='left')
+        self.health_label.pack(fill='x', padx=4)
+        self.events = self.tk.Listbox(health, height=4, font=('', 9), exportselection=False)
+        self.events.pack(fill='both', expand=True, padx=4, pady=3)
+        self.navigation_status = self.tk.StringVar(value='Navigation: unavailable')
+        navigation_label = self.ttk.Label(page, textvariable=self.navigation_status, wraplength=1160)
+        navigation_label.pack(fill='x', padx=4)
+        self.full_width_labels.append(navigation_label)
+        self.evidence_status = self.tk.StringVar(value='No current observations. Map Z is an estimate, not AGL. Operation time is not verified flight time.')
+        evidence_label = self.ttk.Label(page, textvariable=self.evidence_status, wraplength=1160, foreground='#686868', font=('', 9))
+        evidence_label.pack(fill='x', padx=4)
+        self.full_width_labels.append(evidence_label)
         actions = self.ttk.Frame(page)
         actions.pack(fill='x')
         self.ttk.Button(actions, text='Start webcam / hand tracking', command=self.start_webcam).pack(side='left')
+        self.ttk.Button(actions, text='Pointing reference…', command=lambda: self.toggle_panel(self.reference_panel)).pack(side='left')
+        self.ttk.Button(actions, text='Detailed status…', command=lambda: self.toggle_panel(self.dashboard_details)).pack(side='left')
+        self.reference_panel = self.ttk.Frame(page)
+        axis_controls = self.ttk.Frame(self.reference_panel)
+        axis_controls.pack(fill='x')
         for axis in range(3):
-            self.ttk.Button(actions, text='Capture reference +'+ 'XYZ'[axis], command=lambda a=axis: self.worker_command({'command': 'axis', 'axis': a})).pack(side='left')
-        self.ttk.Button(actions, text='Save measured pointing reference', command=self.save_reference).pack(side='left')
-        ref = self.ttk.Frame(page)
+            self.ttk.Button(axis_controls, text='Capture reference +'+ 'XYZ'[axis], command=lambda a=axis: self.worker_command({'command': 'axis', 'axis': a})).pack(side='left')
+        self.ttk.Button(axis_controls, text='Save measured pointing reference', command=self.save_reference).pack(side='left')
+        ref = self.ttk.Frame(self.reference_panel)
         ref.pack(fill='x')
         self.reference_frame = self.entry(ref, 0, 'Commissioned map reference ID', '')
         self.reference_error = self.entry(ref, 1, 'Measured alignment uncertainty (degrees)', '')
-        self.ttk.Label(page, text='For each reference, point along independently measured map +X/+Y/+Z and keep the hand steady. Reference expires after 30 minutes.').pack(anchor='w')
-        self.dashboard = self.text(page, height=11)
+        self.ttk.Label(self.reference_panel, text='Point along independently measured map +X/+Y/+Z. Capturing inhibits pointing. Reference expires after 30 minutes.').pack(anchor='w')
+        self.dashboard_details = self.ttk.Frame(page)
+        self.dashboard = self.text(self.dashboard_details, height=7)
+
+    def toggle_panel(self, panel):
+        if panel.winfo_manager():
+            panel.pack_forget()
+        else:
+            panel.pack(fill='x')
+
+    def image_panel(self, parent, title, count=2, framed=True):
+        panel = self.ttk.LabelFrame(parent, text=title) if framed else self.ttk.Frame(parent)
+        if not framed:
+            panel.pack(fill='both', expand=True)
+        row = self.ttk.Frame(panel)
+        row.pack(fill='both', expand=True)
+        images = []
+        for side in range(count):
+            image = self.ttk.Label(row, text='Unavailable / stale', anchor='center')
+            image.pack(side='left', expand=True)
+            images.append(image)
+        return panel, images
+
+    def spatial_panel(self, parent, height=260):
+        canvas = self.tk.Canvas(parent, width=600, height=height, background='#17222c', highlightthickness=0)
+        canvas.pack(fill='both', expand=True)
+        return canvas
 
     def start_webcam(self):
-        if self.worker and self.worker.is_alive():
-            return
+        if self.worker:
+            if self.worker.is_alive():
+                return
+            self.worker.join(timeout=0)
         self.worker = self.context.Process(target=self.worker_target,
             args=(self.frames, self.output, self.args.calibration, self.args.camera, self.worker_commands), daemon=True)
         self.worker.start()
@@ -315,7 +427,11 @@ class OperatorApplication:
 
     def calibration_page(self):
         page = self.pages['Stereo calibration']
-        form = self.ttk.Frame(page)
+        settings_area = self.ttk.LabelFrame(page, text='Acquisition and measured checkerboard configuration')
+        settings_area.pack(fill='x')
+        form = self.ttk.Frame(settings_area)
+        self.calibration_form = form
+        self.ttk.Button(settings_area, text='Show / hide settings', command=lambda: self.toggle_panel(form)).pack(anchor='w')
         form.pack(fill='x')
         self.capture_values = {}
         defaults = {'left_camera_id': '/dev/v4l/by-path/platform-xhci-hcd.0-usb-0:1:1.0-video-index0',
@@ -332,24 +448,51 @@ class OperatorApplication:
             variable = self.tk.StringVar(value=default)
             self.ttk.Entry(form, textvariable=variable, width=65 if name.endswith('id') else 16).grid(row=row, column=column*2+1, sticky='ew')
             self.capture_values[name] = variable
-        self.ttk.Label(page, text='Columns/rows are INNER CORNERS, not printed squares. Measure several actual printed squares with a ruler, divide by their count, convert mm ÷ 1000 to metres. Camera names shown are historical; verify ordering.').pack(fill='x')
+        instruction = self.ttk.Label(form, text='Columns/rows are INNER CORNERS, not printed squares. Measure several actual printed squares with a ruler, divide by their count, convert mm ÷ 1000 to metres. Camera names shown are historical; verify ordering.', wraplength=1160)
+        instruction.grid(row=8, column=0, columnspan=4, sticky='ew')
+        self.full_width_labels.append(instruction)
         naming = self.ttk.Frame(page)
         naming.pack(fill='x')
         self.dataset_name = self.entry(naming, 0, 'Persistent dataset name (resume uses recorded settings)', 'checkerboard')
         actions = self.ttk.Frame(page)
         actions.pack(fill='x', pady=3)
+        self.calibration_buttons = {}
         for index, (label, action) in enumerate([('Create dataset', self.create_dataset), ('Resume dataset', self.resume_dataset), ('Import CLI dataset', self.import_dataset), ('Live stereo', self.live_stereo),
                               ('Persist camera settings', self.persist_camera_settings),
-                              ('Resume capture', lambda: self.call('resume')), ('Capture pair', lambda: self.call('capture')),
+                              ('Resume capture', lambda: self.call('resume')), ('Capture pair', self.capture_pair),
                               ('Auto capture', lambda: self.call('auto', enabled=True)), ('Pause', lambda: self.call('pause')),
                               ('Cancel / preserve', lambda: self.call('cancel')), ('Run calibration', lambda: self.call('calibrate')),
                               ('Persist selected calibration', lambda: self.call('activate'))]):
-            self.ttk.Button(actions, text=label, command=action).grid(row=index//6, column=index%6, sticky='ew', padx=1)
-        previews = self.ttk.Frame(page)
+            button = self.ttk.Button(actions, text=label, command=action)
+            button.grid(row=index//6, column=index%6, sticky='ew', padx=1)
+            self.calibration_buttons[label] = button
+        indicators = self.ttk.Frame(page)
+        indicators.pack(fill='x', padx=5, pady=3)
+        self.board_quality = [self.tk.StringVar(value=side+': preview only — configure a dataset for target assessment') for side in ('Left', 'Right')]
+        self.board_quality_labels = []
+        for column, value in enumerate(self.board_quality):
+            label = self.ttk.Label(indicators, textvariable=value, wraplength=550, justify='left')
+            label.grid(row=0, column=column, sticky='ew', padx=4)
+            indicators.columnconfigure(column, weight=1)
+            self.board_quality_labels.append(label)
+        self.pair_quality = self.tk.StringVar(value='Host receipt pairing: unavailable')
+        self.capture_quality = self.tk.StringVar(value='Next capture: unavailable')
+        self.last_capture = self.tk.StringVar(value='No capture requested')
+        pair_label = self.ttk.Label(page, textvariable=self.pair_quality, wraplength=1160)
+        pair_label.pack(fill='x', padx=6)
+        self.capture_quality_label = self.ttk.Label(page, textvariable=self.capture_quality, wraplength=1160)
+        self.capture_quality_label.pack(fill='x', padx=6)
+        last_capture_label = self.ttk.Label(page, textvariable=self.last_capture, wraplength=1160)
+        last_capture_label.pack(fill='x', padx=6)
+        self.full_width_labels.extend((pair_label, self.capture_quality_label, last_capture_label))
+        progress = self.ttk.Frame(page)
+        progress.pack(fill='x', padx=6)
+        self.capture_progress = self.tk.StringVar(value='No dataset loaded')
+        self.ttk.Label(progress, textvariable=self.capture_progress).pack(side='left')
+        self.capture_bar = self.ttk.Progressbar(progress, mode='determinate', maximum=20)
+        self.capture_bar.pack(side='left', fill='x', expand=True, padx=8)
+        previews, self.stereo = self.image_panel(page, 'Left camera / Right camera — live overlays or explicitly inspected pair')
         previews.pack(fill='x')
-        self.stereo = [self.ttk.Label(previews, text=side+' preview unavailable') for side in ('Left', 'Right')]
-        for label in self.stereo:
-            label.pack(side='left', expand=True)
         bottom = self.ttk.Frame(page)
         bottom.pack(fill='both', expand=True)
         pairs = self.ttk.Frame(bottom)
@@ -358,20 +501,36 @@ class OperatorApplication:
         self.pairs.pack(fill='y', expand=True)
         self.ttk.Button(pairs, text='Inspect selected pair', command=self.inspect_pair).pack()
         self.ttk.Button(pairs, text='Delete / replace selected', command=self.delete_pair).pack()
-        self.calibration_status = self.text(bottom, height=6)
+        self.calibration_status = self.text(bottom, height=4)
 
     def capture_settings(self):
         integers = ('columns', 'rows', 'width', 'height', 'required_count')
         strings = ('left_camera_id', 'right_camera_id', 'pixel_format')
         return CaptureSettings(**{name: int(var.get()) if name in integers else var.get() if name in strings else float(var.get()) for name, var in self.capture_values.items()})
 
+    def acquisition_settings(self):
+        values = {key: self.capture_values[key].get() for key in
+                  ('left_camera_id', 'right_camera_id', 'width', 'height', 'fps', 'pixel_format')}
+        for key in ('width', 'height'):
+            values[key] = int(values[key])
+        values['fps'] = float(values['fps'])
+        return validate_acquisition_settings(values)
+
     def create_dataset(self):
         from dataclasses import asdict
         try:
-            self.call('dataset', settings=asdict(self.capture_settings()), name=self.dataset_name.get())
+            self.call('dataset', lambda _: self.calibration_form.pack_forget(),
+                      settings=asdict(self.capture_settings()), name=self.dataset_name.get())
             self.call('view', view='raw')
         except ValueError as error:
             self.notice.set(str(error))
+
+    def capture_pair(self):
+        self.last_capture.set('Capture requested — waiting for backend acceptance')
+        def result(quality):
+            self.last_capture.set('Last capture: ACCEPTED and persisted' if quality.get('accepted') else
+                                  'Last capture: REJECTED — '+'; '.join(quality.get('reasons', [])))
+        self.call('capture', result)
 
     def persist_camera_settings(self):
         from dataclasses import asdict
@@ -385,6 +544,7 @@ class OperatorApplication:
             for name, value in result['settings'].items():
                 self.capture_values[name].set(str(value))
             self.notice.set('Dataset restored with original acquisition settings; resume capture when both previews are current')
+            self.calibration_form.pack_forget()
         self.call('resume_dataset', loaded, name=self.dataset_name.get())
         self.call('view', view='raw')
 
@@ -410,6 +570,7 @@ class OperatorApplication:
 
     def live_stereo(self):
         self.inspecting_pair = False
+        self.calibration_form.pack_forget()
         self.call('view', view='raw')
 
     def delete_pair(self):
@@ -422,15 +583,11 @@ class OperatorApplication:
         actions = self.ttk.Frame(page)
         actions.pack(fill='x')
         for view in ('raw', 'rectified', 'disparity', 'depth', 'spatial', 'none'):
-            self.ttk.Button(actions, text=view.title(), command=lambda v=view: self.call('view', view=v)).pack(side='left')
+            self.ttk.Button(actions, text=view.title(), command=lambda v=view: self.select_diagnostic_view(v)).pack(side='left')
         self.ttk.Label(page, text='Read-only production outputs. Only selected image/cloud products subscribe; stale measurements disappear. Cloud view is map XY; forward coverage remains limited.').pack(fill='x')
-        previews = self.ttk.Frame(page)
+        previews, self.diagnostic_images = self.image_panel(page, 'Selected production view')
         previews.pack(fill='x')
-        self.diagnostic_images = [self.ttk.Label(previews, text='No current diagnostic image') for _ in range(2)]
-        for label in self.diagnostic_images:
-            label.pack(side='left', expand=True)
-        self.spatial_canvas = self.tk.Canvas(page, width=900, height=260, background='#17222c', highlightthickness=0)
-        self.spatial_canvas.pack(fill='x')
+        self.spatial_canvas = self.spatial_panel(page)
         self.diagnostic_images[0].bind('<Button-1>', self.depth_click)
         distance = self.ttk.Frame(page)
         distance.pack(fill='x')
@@ -575,13 +732,43 @@ class OperatorApplication:
             self.flight(command)
 
     def tab_changed(self, _):
-        title = self.tabs.tab(self.tabs.select(), 'text')
-        if self.maintenance.process:
-            self.call('view', view='raw' if title == 'Stereo calibration' else 'none')
+        self.select_visible_products()
 
-    def display(self, widget, image, key):
+    def select_diagnostic_view(self, view):
+        self.diagnostic_view = view
+        self.select_visible_products()
+
+    def select_visible_products(self):
+        if self.maintenance.process is None and not self.maintenance.received:
+            return
+        title = self.tabs.tab(self.tabs.select(), 'text')
+        view = self.dashboard_view.get() if title == 'Flight dashboard' else (
+            'raw' if title == 'Stereo calibration' else self.diagnostic_view if title == 'Diagnostics' else 'none')
+        spatial = title == 'Flight dashboard' or view == 'spatial'
+        assess_board = title == 'Stereo calibration'
+        selection = (self.maintenance.generation, view, spatial, assess_board)
+        if selection != self.active_monitor_selection:
+            if self.call('view', view=view, spatial=spatial, assess_board=assess_board) is not None:
+                self.active_monitor_selection = selection
+
+    def monitor_height(self):
+        return min(180, max(100, (self.root.winfo_height()-480)//2))
+
+    def resize_monitor(self, event):
+        if event.widget is not self.root:
+            return
+        self.critical_label.configure(wraplength=max(400, event.width-20))
+        self.notice_label.configure(wraplength=max(400, event.width-20))
+        for label in (self.tracking_label, self.forward_label, self.health_label):
+            label.configure(wraplength=max(280, (event.width-50)//2))
+        for label in self.full_width_labels:
+            label.configure(wraplength=max(400, event.width-36))
+        for label in self.board_quality_labels:
+            label.configure(wraplength=max(280, (event.width-50)//2))
+
+    def display(self, widget, image, key, bounds=(560, 260)):
         height, width = image.shape[:2]
-        scale = min(560/width, 260/height, 1.)
+        scale = min(bounds[0]/width, bounds[1]/height, 1.)
         shown_width, shown_height = max(1, int(width*scale)), max(1, int(height*scale))
         image = cv2.resize(image, (shown_width, shown_height))
         ok, encoded = cv2.imencode('.png', image, [cv2.IMWRITE_PNG_COMPRESSION, 1])
@@ -592,34 +779,188 @@ class OperatorApplication:
         widget.configure(image=photo, text='')
         return width, height, shown_width, shown_height
 
-    def display_images(self, widgets, images, label):
+    def display_images(self, widgets, images, label, bounds=(560, 260)):
         for index, widget in enumerate(widgets):
-            if index < len(images):
-                if self.displayed_images.get(str(widget)) == images[index]:
+            if index < len(images) and images[index]:
+                token = (images[index], bounds)
+                if self.displayed_images.get(str(widget)) == token:
                     continue
                 image = cv2.imdecode(np.frombuffer(base64.b64decode(images[index]), np.uint8), cv2.IMREAD_COLOR)
                 if image is not None:
-                    size = self.display(widget, image, str(id(widget)))
-                    self.displayed_images[str(widget)] = images[index]
+                    size = self.display(widget, image, str(id(widget)), bounds)
+                    self.displayed_images[str(widget)] = token
                     if label == 'depth' and index == 0:
                         self.photos['depth_original'] = size
             else:
                 widget.configure(image='', text='Unavailable / stale')
                 self.displayed_images.pop(str(widget), None)
 
+    @staticmethod
+    def ordered_images(snapshot):
+        images = snapshot.get('images', [])
+        if not images or 'image_topics' not in snapshot:
+            return images
+        by_topic = dict(zip(snapshot['image_topics'], images))
+        return [by_topic.get(topic) for topic in IMAGE_VIEWS.get(snapshot.get('view'), ())]
+
+    @staticmethod
+    def number(value):
+        return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+
+    @staticmethod
+    def vector(value):
+        if isinstance(value, dict):
+            value = [value.get(key) for key in ('x', 'y', 'z')]
+        if not isinstance(value, (tuple, list)) or len(value) != 3:
+            return None
+        return value if all(OperatorApplication.number(v) is not None for v in value) else None
+
+    @staticmethod
+    def observation(snapshot, topic):
+        entry = snapshot.get('observations', {}).get(topic, {})
+        value = entry.get('value')
+        generated = OperatorApplication.number(snapshot.get('remote_unix'))
+        delay = max(0., time.time()-generated) if generated is not None else 0.
+        age = OperatorApplication.number(entry.get('age_s'))
+        maximum = 2. if topic.startswith('flight_controller/') else 1.
+        if topic == 'planning/trajectory' and isinstance(value, dict):
+            maximum = OperatorApplication.number(value.get('duration')) or 0.
+        if topic != 'flight_controller/identity' and age is not None and age+delay > maximum:
+            return {}
+        return value if entry.get('valid') is True and isinstance(value, dict) and not value.get('invalid') else {}
+
+    def update_dashboard(self, now, connected, status, drone, snapshot, visible):
+        unavailable = 'Unavailable'
+        values = {key: unavailable for key in self.telemetry}
+        values['Connection'] = ('UDP current' if connected else 'UDP stale/offline') + (' / Pi live' if snapshot else ' / Pi offline')
+        if connected:
+            values.update({'Mode': str(drone.get('mode', unavailable)),
+                           'Authorization': 'Enabled' if self.connection.enabled else 'Not enabled',
+                           'Armed': {True: 'YES', False: 'NO'}.get(drone.get('armed'), unavailable) if type(drone.get('armed')) is bool else unavailable,
+                           'Actuator output': {True: 'ENABLED', False: 'INHIBITED'}.get(drone.get('hardware_output_enabled'), unavailable) if type(drone.get('hardware_output_enabled')) is bool else unavailable,
+                           'Telemetry age': f'{max(0, now-self.connection.last_reply)*1000:.0f} ms'})
+            latency = self.number(getattr(self.connection, 'round_trip_ms', None))
+            if latency is not None and latency >= 0:
+                values['UDP round trip'] = f'{latency:.1f} ms'
+        position = self.vector(drone.get('position')) if connected and drone.get('localization_valid') is True else None
+        velocity = self.vector(drone.get('velocity')) if connected and drone.get('localization_valid') is True else None
+        estimate = self.observation(snapshot, 'perception/state_estimate')
+        if not connected and estimate.get('valid') is True and estimate.get('header', {}).get('frame_id') == 'map':
+            position, velocity = self.vector(estimate.get('position')), self.vector(estimate.get('velocity'))
+        if position is not None:
+            values['Altitude (map Z)'] = f'{position[2]:+.2f} m'
+        if velocity is not None:
+            values['Speed'] = f'{math.sqrt(sum(v*v for v in velocity)):.2f} m/s'
+        attitude = self.vector(drone.get('rpy')) if connected and drone.get('sensors_available') is True else None
+        if attitude is not None:
+            values['Heading (map yaw)'] = f'{math.degrees(attitude[2]):+.1f}°'
+        power = self.observation(snapshot, 'flight/onboard_health')
+        voltage = self.number(drone.get('battery_voltage_v')) if connected and drone.get('battery_voltage_valid') is True else None
+        if voltage is not None and voltage > 0:
+            values['Battery / UPS'] = f'{voltage:.2f} V'
+        elif self.number(power.get('ups_voltage_v')) is not None and power['ups_voltage_v'] > 0:
+            values['Battery / UPS'] = f'UPS {power["ups_voltage_v"]:.2f} V'
+        if self.operation_started is not None:
+            elapsed = max(0, int(now-self.operation_started))
+            values['Operation elapsed'] = f'{elapsed//60:02d}:{elapsed%60:02d}'
+        for key, value in values.items():
+            self.telemetry[key].set(value)
+            self.telemetry_labels[key].configure(foreground='#686868' if value == unavailable else '#17222c')
+        sample = self.latest_sample
+        tracking = bool(sample and 0 <= now-sample[0] < .2 and sample[1] is not None and self.worker_status.get('tracking_detected', True))
+        reference = bool(sample and self.number(sample[4]) is not None and sample[4] > time.time() and not self.worker_status.get('reference_error'))
+        direction = ', '.join(f'{v:+.2f}' for v in sample[1]) if tracking and self.vector(sample[1]) else unavailable
+        uncertainty = self.number(sample[3]) if tracking else None
+        confidence = f'angular σ {math.degrees(uncertainty):.1f}°' if uncertainty is not None else 'confidence unavailable'
+        self.tracking_status.set(f'{"TRACKING" if tracking else "TRACKING LOST / INVALID"} • direction {direction} • {confidence}\nReference: {"current" if reference else "missing / expired / invalid"} • {self.worker_status.get("reference", {}).get("message", "No reference capture active")}')
+        diagnostics = self.observation(snapshot, 'perception/diagnostics').get('status', [])
+        camera = next((s for s in diagnostics if s.get('name') == 'uvc_acquisition'), {})
+        perception = next((s for s in diagnostics if s.get('name') == 'stereo_perception'), {})
+        planner = self.observation(snapshot, 'planning/status')
+        navigation = status.get('navigation') if connected else None
+        if navigation is None:
+            navigation = self.observation(snapshot, 'mission/status').get('detail', unavailable)
+        recovery = status.get('landing_state', unavailable) if connected else unavailable
+        self.health_status.set(f'Camera: {camera.get("message", unavailable)}\nPerception: {perception.get("message", unavailable)}\nLocalization: {drone.get("localization_valid", unavailable) if connected else estimate.get("valid", unavailable)} • Controller: {drone.get("connected", unavailable) if connected else unavailable}\nPlanning: {planner.get("detail", unavailable)}\nRecovery: {recovery} • UDP/Pi: {"current" if connected else "stale"}/{"current" if snapshot else "stale"}')
+        self.navigation_status.set(f'Navigation: {navigation} | ACK: {self.connection.last_ack} | ARM/TAKEOFF availability is decided by native readiness ({drone.get("ready", unavailable)}).')
+        simulated = drone.get('simulated') is True or any(s.get('hardware_id') == 'synthetic' for s in diagnostics)
+        self.evidence_status.set(('SIMULATED observations — not physical evidence. ' if simulated else 'Reported/estimated observations; ACK is not physical execution. ') +
+            'Map Z is not AGL; map yaw is not compass heading. Operation elapsed is not verified flight time. Forward sensing only.')
+        event_state = {'UDP': 'current' if connected else 'stale/offline', 'Pi diagnostics': 'current' if snapshot else 'stale/offline',
+                       'Mode (reported)': values['Mode'], 'Armed (reported)': values['Armed'],
+                       'Navigation (reported)': str(navigation), 'Recovery (reported)': str(recovery), 'ACK': self.connection.last_ack,
+                       'Tracking': 'valid' if tracking else 'lost/invalid', 'Fault (reported)': str(drone.get('blocked_reasons', unavailable))}
+        changed = False
+        for key, value in event_state.items():
+            if self.last_event_state.get(key) != value:
+                self.event_rows.append(f'{time.strftime("%H:%M:%S")} {key}: {value}')
+                self.last_event_state[key] = value
+                changed = True
+        if changed:
+            self.event_rows = self.event_rows[-64:]
+            self.events.delete(0, 'end')
+            for event in self.event_rows:
+                self.events.insert('end', event)
+            self.events.see('end')
+        if visible:
+            height = self.monitor_height()
+            if self.webcam_frame is not None and now-self.last_frame < .5 and (sample is None or now-sample[0] < .5):
+                if now-self.last_webcam_render >= .1:
+                    self.display(self.webcam, self.webcam_frame, 'webcam', (520, height))
+                    self.last_webcam_render = now
+            else:
+                self.webcam.configure(image='', text='Webcam unavailable / stale')
+            if snapshot.get('view') == self.dashboard_view.get():
+                self.display_images(self.forward_images, self.ordered_images(snapshot), 'dashboard', (260, height))
+            else:
+                self.display_images(self.forward_images, [], 'dashboard')
+            self.forward_status.set(f'{self.dashboard_view.get().title()} • {"current production stream" if snapshot.get("images") else "unavailable / stale"} • host receipt timing, exposure sync unverified')
+            if self.last_dashboard_received != (self.maintenance.received, bool(snapshot)):
+                self.draw_spatial(snapshot.get('observations', {}), self.dashboard_spatial, snapshot.get('remote_unix'))
+                self.last_dashboard_received = self.maintenance.received, bool(snapshot)
+            if self.dashboard_details.winfo_manager():
+                self.show(self.dashboard, {'controller': drone, 'pointing': self.latest_sample,
+                    'reference_and_worker_status': self.worker_status, 'resources': snapshot.get('resources', {}),
+                    'observations': snapshot.get('observations', {})})
+
+    def update_capture_quality(self, snapshot):
+        dataset, quality = snapshot.get('dataset') or {}, snapshot.get('quality') or {}
+        for side, name in enumerate(('left', 'right')):
+            result = quality.get(name)
+            if result:
+                self.board_quality[side].set(f'{name.title()}: {"BOARD DETECTED" if result.get("found") else "BOARD MISSING"} | sharpness {result.get("sharpness", 0):.1f}\nExposure clipped {result.get("clipped_fraction", 0)*100:.1f}% | image coverage {result.get("coverage", 0)*100:.1f}%')
+                self.board_quality_labels[side].configure(foreground='#176641' if result.get('found') and not result.get('reasons') else '#ae1900')
+            else:
+                self.board_quality[side].set(f'{name.title()}: target assessment unavailable — live preview does not require a checkerboard')
+                self.board_quality_labels[side].configure(foreground='#686868')
+        skew = self.number(quality.get('host_receipt_skew_s'))
+        limit = dataset.get('settings', {}).get('pair_tolerance_s')
+        self.pair_quality.set(f'Host receipt pairing: {skew*1000:.2f} ms / limit {limit*1000:.2f} ms — exposure synchronization unverified' if skew is not None and self.number(limit) is not None else 'Host receipt pairing unavailable; configure a dataset to assess stereo timing')
+        accepted = quality.get('accepted') is True
+        reasons = '; '.join(quality.get('reasons', []))
+        self.capture_quality.set('Next capture: READY — accepted quality and pose diversity' if accepted else
+                                 'Next capture: REJECTED — '+reasons if quality else 'Next capture: unavailable; select live stereo and configure a dataset')
+        self.capture_quality_label.configure(foreground='#176641' if accepted else '#ae1900' if quality else '#686868')
+        count = len(dataset.get('pairs', []))
+        required = dataset.get('settings', {}).get('required_count', 20)
+        self.capture_bar.configure(maximum=required, value=count)
+        self.capture_progress.set(f'{count}/{required} accepted • {dataset.get("state", "no dataset")} • auto {"ON" if snapshot.get("auto_capture") else "OFF"}')
+
     def tick(self):
+        if self.closed:
+            return
         try:
             self._tick()
         except Exception as error:
             self.notice.set('Operator rendering: '+str(error)+'; onboard watchdogs remain independent')
-        if self.root.winfo_exists():
-            self.root.after(50, self.tick)
+        if not self.closed:
+            self.tick_id = self.root.after(50, self.tick)
 
     def _tick(self):
         now = time.monotonic()
         try:
             frame = self.frames.get_nowait()
-            self.display(self.webcam, frame, 'webcam')
+            self.webcam_frame = frame
             self.last_frame = now
         except queue.Empty:
             pass
@@ -646,31 +987,39 @@ class OperatorApplication:
                 self.notice.set(reply['local'])
             elif 'error' in reply:
                 self.callbacks.pop(reply.get('id'), None)
+                self.active_monitor_selection = None
                 self.notice.set(reply['error'])
             else:
                 callback = self.callbacks.pop(reply.get('id'), None)
                 if callback:
                     callback(reply['result'])
-                else:
-                    self.notice.set('Maintenance result: '+json.dumps(reply['result'], default=str)[:350])
         connected = now-self.connection.last_reply < .5
         status = self.connection.status if connected else {}
         drone = status.get('status', {})
-        inhibited = not drone['hardware_output_enabled'] if type(drone.get('hardware_output_enabled')) is bool else 'UNVERIFIED'
-        self.critical.set(f'Flight UDP: {"current" if connected else "DISCONNECTED / STALE"} | authorized: {self.connection.enabled if connected else "UNAVAILABLE"} | observed armed: {drone.get("armed", "UNAVAILABLE")} | mode: {drone.get("mode", "UNAVAILABLE")} | emergency latch: {self.connection.recovery_latched or status.get("latched", False)}\nInhibition: {inhibited} | readiness: {drone.get("ready", "UNAVAILABLE")} | localization: {drone.get("localization_valid", "UNAVAILABLE")} | sensors: {drone.get("sensors_available", "UNAVAILABLE")} | {drone.get("blocked_reasons", "Current controller feedback required")}')
-        title = self.tabs.tab(self.tabs.select(), 'text')
-        if title == 'Flight dashboard':
-            self.show(self.dashboard, {'classification': 'Authenticated status report; ACK is not physical execution',
-                'telemetry_age_s': now-self.connection.last_reply if self.connection.last_reply else None,
-                'controller': drone, 'navigation': status.get('navigation', 'unavailable'), 'last_acknowledgement': self.connection.last_ack,
-                'pointing': self.latest_sample if self.latest_sample and now-self.latest_sample[0] < .2 else 'Unavailable/stale', 'worker_alive': bool(self.worker and self.worker.is_alive()),
-                'reference_and_worker_status': self.worker_status,
-                'restrictions': 'Forward sensing only; independent pilot recovery required. No verified physical flight timer is available.'})
-        fresh = now-self.maintenance.received < 1
+        generated = self.number(self.maintenance.snapshot.get('remote_unix'))
+        fresh = now-self.maintenance.received < 1 and generated is not None and -.1 <= time.time()-generated < 1
         snapshot = self.maintenance.snapshot if fresh else {}
+        if connected and self.connection.started and self.operation_started is None:
+            self.operation_started = now
+        self.emergency_observed |= bool(self.connection.recovery_latched or status.get('latched') or drone.get('emergency'))
+        if connected:
+            if drone.get('blocked_reasons'):
+                self.last_fault_report = str(drone['blocked_reasons'])
+            elif drone.get('ready') is True:
+                self.last_fault_report = ''
+        inhibited = not drone['hardware_output_enabled'] if type(drone.get('hardware_output_enabled')) is bool else 'UNVERIFIED'
+        fault = drone.get('blocked_reasons') if connected else 'Last observed fault (link stale): '+self.last_fault_report if self.last_fault_report else 'Current controller feedback required'
+        power = self.observation(snapshot, 'flight/onboard_health')
+        power_fault = ' | ONBOARD POWER/THERMAL FAULT' if power.get('healthy') is False else ''
+        self.critical.set(f'Flight UDP: {"current" if connected else "DISCONNECTED / STALE"} | authorized: {self.connection.enabled if connected else "UNAVAILABLE"} | observed armed: {drone.get("armed", "UNAVAILABLE")} | mode: {drone.get("mode", "UNAVAILABLE")} | emergency latch: {self.emergency_observed} (observed this session)\nInhibition: {inhibited} | readiness: {drone.get("ready", "UNAVAILABLE")} | localization: {drone.get("localization_valid", "UNAVAILABLE")} | sensors: {drone.get("sensors_available", "UNAVAILABLE")} | {fault}{power_fault}')
+        title = self.tabs.tab(self.tabs.select(), 'text')
+        if now-self.last_dashboard_update >= .1:
+            self.update_dashboard(now, connected, status, drone, snapshot, title == 'Flight dashboard')
+            self.last_dashboard_update = now
         if title == 'Stereo calibration':
+            self.update_capture_quality(snapshot)
             if not self.inspecting_pair:
-                self.display_images(self.stereo, snapshot.get('images', []), 'live')
+                self.display_images(self.stereo, self.ordered_images(snapshot), 'live', (460, max(120, min(230, self.root.winfo_height()-570))))
             dataset = snapshot.get('dataset') or {}
             ids = [pair['id'] for pair in dataset.get('pairs', [])]
             if ids != self.pair_ids:
@@ -683,9 +1032,9 @@ class OperatorApplication:
                 'solve': snapshot.get('solve'), 'calibration': dataset.get('calibration'),
                 'maintenance': self.maintenance.error if not fresh else 'Current; host receipt timestamps are not exposure synchronization'})
         elif title == 'Diagnostics':
-            self.display_images(self.diagnostic_images, snapshot.get('images', []), snapshot.get('view', 'none'))
+            self.display_images(self.diagnostic_images, self.ordered_images(snapshot), snapshot.get('view', 'none'))
             if self.last_diagnostic_received != (self.maintenance.received, fresh):
-                self.draw_spatial(snapshot.get('observations', {}))
+                self.draw_spatial(snapshot.get('observations', {}), generated_at=snapshot.get('remote_unix'))
                 self.last_diagnostic_received = self.maintenance.received, fresh
             self.show(self.diagnostic_text, {'latest_reference_measurement': self.depth_result,
                 'resources': snapshot.get('resources', 'Unavailable/stale'),
@@ -693,49 +1042,70 @@ class OperatorApplication:
         if self.connection.quitting and connected and status.get('safe_to_quit'):
             self.close()
 
-    def draw_spatial(self, observations):
-        canvas = self.spatial_canvas
+    def draw_spatial(self, observations, canvas=None, generated_at=None):
+        canvas = self.spatial_canvas if canvas is None else canvas
         canvas.delete('all')
-        cloud = observations.get('perception/occupied_points', {}).get('value') or {}
-        occupancy = observations.get('mapping/occupied_voxels', {}).get('value') or {}
-        points = np.asarray(cloud.get('points', []), dtype=float)
-        state = observations.get('perception/state_estimate', {}).get('value') or {}
-        trajectory = observations.get('planning/trajectory', {}).get('value') or {}
-        poses = [p.get('position', {}) for p in trajectory.get('points', [])]
-        points2 = [tuple(p.get(k, 0) for k in ('x', 'y')) for p in poses]
-        position = state.get('position') if state.get('valid') else None
-        origin = [position.get('x', 0), position.get('y', 0)] if position else [0, 0]
-        width = max(600, canvas.winfo_width())
+        data = {'observations': observations, 'remote_unix': generated_at}
+        rejected_frames = []
+        def in_map(topic):
+            value = self.observation(data, topic)
+            frame = value.get('frame', value.get('header', {}).get('frame_id'))
+            if value and frame != 'map':
+                rejected_frames.append(str(frame))
+                return {}
+            return value
+        cloud, occupancy = in_map('perception/occupied_points'), in_map('mapping/occupied_voxels')
+        state, trajectory = in_map('perception/state_estimate'), in_map('planning/trajectory')
+        position = self.vector(state.get('position')) if state.get('valid') is True else None
+        origin = position[:2] if position is not None else [0, 0]
+        width, height = max(1, canvas.winfo_width()), max(1, canvas.winfo_height())
+        if width < 10:
+            width, height = int(canvas.cget('width')), int(canvas.cget('height'))
         scale = 25
         def project(x, y):
-            return width/2 + (x-origin[0])*scale, 135-(y-origin[1])*scale
+            return width/2 + (x-origin[0])*scale, (height+30)/2-(y-origin[1])*scale
         for distance in range(-10, 11, 2):
             x, y = project(origin[0]+distance, origin[1])
-            canvas.create_line(x, 20, x, 250, fill='#293d50')
+            canvas.create_line(x, 35, x, height, fill='#293d50', tags='grid')
             x, y = project(origin[0], origin[1]+distance)
-            canvas.create_line(0, y, width, y, fill='#293d50')
-        if points.ndim == 2 and points.shape[1] == 3:
-            for x, y, _ in points[:2000]:
+            canvas.create_line(0, y, width, y, fill='#293d50', tags='grid')
+        for point in cloud.get('points', [])[:2000]:
+            if self.vector(point) is not None:
+                x, y, _ = point
                 px, py = project(x, y)
-                canvas.create_rectangle(px-1, py-1, px+1, py+1, fill='#efb260', outline='')
+                canvas.create_rectangle(px-1, py-1, px+1, py+1, fill='#efb260', outline='', tags='observed')
         for point in occupancy.get('points', [])[:2000]:
-            if len(point) == 3:
+            if self.vector(point) is not None:
                 px, py = project(point[0], point[1])
-                canvas.create_rectangle(px-2, py-2, px+2, py+2, outline='#da788b')
+                canvas.create_rectangle(px-2, py-2, px+2, py+2, outline='#da788b', tags='occupied')
+        points2 = [self.vector(p.get('position')) for p in trajectory.get('points', [])[:2000]]
+        points2 = [p for p in points2 if p is not None]
         if len(points2) >= 2:
-            canvas.create_line(*[coordinate for x, y in points2[:2000] for coordinate in project(x, y)], fill='#62d9fa', width=2)
-        if position:
+            canvas.create_line(*[coordinate for x, y, _ in points2 for coordinate in project(x, y)], fill='#62d9fa', width=2, tags='trajectory')
+        if position is not None:
             px, py = project(*origin)
-            canvas.create_oval(px-5, py-5, px+5, py+5, fill='#a3f3a3')
-        canvas.create_text(8, 8, anchor='nw', fill='white', text=f'Map XY metres | grid 2 m | cloud: {cloud.get("frame", "UNAVAILABLE")} | green pose; blue plan; amber points; pink occupied voxels. No unseen-space guarantee.')
+            canvas.create_oval(px-5, py-5, px+5, py+5, fill='#a3f3a3', tags='pose')
+        caption = 'Map XY • 2 m grid • green estimated pose; blue planned artifact; amber observed points; pink occupancy.'
+        if position is None:
+            caption += ' Pose unavailable.'
+        if rejected_frames:
+            caption += ' Hidden incompatible frames: '+', '.join(rejected_frames)
+        canvas.create_text(8, 6, anchor='nw', fill='white', width=max(1, width-16), text=caption, tags='legend')
 
     def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.root.after_cancel(self.tick_id)
         self.maintenance.close()
         if self.worker:
             self.worker.terminate()
             self.worker.join(timeout=1)
         if hasattr(self.connection, 'close'):
             self.connection.close()
+        self.callbacks.clear()
+        self.photos.clear()
+        self.webcam_frame = None
         self.root.destroy()
 
     def run(self):

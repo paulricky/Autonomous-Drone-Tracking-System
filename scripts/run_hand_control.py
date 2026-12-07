@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One Mac operator window. UI and network stay independent of MediaPipe worker."""
 import argparse
+from collections import deque
 import multiprocessing as mp
 from pathlib import Path
 import queue
@@ -98,6 +99,8 @@ class Connection:
         self.session = None
         self.seq = self.reply_seq = 0
         self.last_reply = 0
+        self.round_trip_ms = None
+        self.recent_sends = deque(maxlen=32)
         self.status = {}
         self.last_ack = 'No command acknowledgement'
         self.enabled = self.started = self.quitting = False
@@ -152,8 +155,10 @@ class Connection:
 
     def send(self, command, **extra):
         self.seq += 1
+        started = time.monotonic()
         self.sock.sendto(encode(self.key, dict(command=command, time=time.time(),
                           session=self.session, seq=self.seq, **extra)), self.peer)
+        self.recent_sends.append((self.seq, started))
 
     def loop(self):
         last_send = 0
@@ -165,6 +170,7 @@ class Connection:
             try:
                 now = time.monotonic()
                 if self.started and (not self.session or now-self.last_reply > .6):
+                    self.round_trip_ms = None
                     self.session = None
                     self.enabled = False
                     if now-last_send > .2:
@@ -207,6 +213,12 @@ class Connection:
                         continue
                     self.session, self.reply_seq = m['session'], m['seq']
                     self.last_reply = time.monotonic()
+                    sent = next((sent for seq, sent in self.recent_sends
+                                 if seq == m.get('request_seq')), None)
+                    if sent is not None:
+                        self.round_trip_ms = (self.last_reply-sent)*1000
+                        self.recent_sends = deque(((seq, sent) for seq, sent in self.recent_sends
+                                                   if seq > m['request_seq']), maxlen=32)
                     self.status = m
                     result = m.get('result', '')
                     if result.startswith('takeoff requested'):

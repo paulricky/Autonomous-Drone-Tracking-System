@@ -118,6 +118,8 @@ class OperatorService:
         self.dataset = None
         self.images, self.observations, self.diagnostics = {}, {}, {}
         self.view = 'none'
+        self.spatial_enabled = False
+        self.assess_board = False
         self.subscribe = subscribe
         self.lock = threading.Lock()
         self.auto_capture = False
@@ -182,11 +184,22 @@ class OperatorService:
             view = request['view']
             if view not in (*IMAGE_VIEWS, 'none', 'spatial'):
                 raise ValueError('Unknown diagnostic view')
+            spatial = request.get('spatial', view == 'spatial')
+            assess_board = request.get('assess_board', view == 'raw')
+            if type(spatial) is not bool or type(assess_board) is not bool:
+                raise ValueError('Diagnostic selections must be boolean')
+            if view == self.view and spatial == self.spatial_enabled and assess_board == self.assess_board:
+                return {'view': view, 'spatial': spatial, 'assess_board': assess_board}
+            self.spatial_enabled = spatial
+            self.assess_board = assess_board
+            if not assess_board or view != 'raw':
+                self.auto_capture = False
             self.subscribe(view)
-            with self.lock:
-                self.images.clear()
+            if view != self.view:
+                with self.lock:
+                    self.images.clear()
             self.view = view
-            return {'view': view}
+            return {'view': view, 'spatial': spatial, 'assess_board': assess_board}
         if command in ('dataset', 'resume_dataset', 'import_dataset'):
             if self.solve and not self.solve.done():
                 raise ValueError('Calibration is running; preserve the active dataset until the native solver finishes')
@@ -213,6 +226,8 @@ class OperatorService:
             elif command == 'auto':
                 if self.dataset.data['state'] != 'capturing':
                     raise ValueError('Resume capture before enabling criteria-based automatic capture')
+                if self.view != 'raw' or not self.assess_board:
+                    raise ValueError('Select live stereo calibration before enabling automatic capture')
                 self.auto_capture = bool(request['enabled'])
             elif command == 'capture':
                 left, right = self.pair()
@@ -398,7 +413,7 @@ class OperatorService:
         with self.lock:
             images = {k: v for k, v in self.images.items() if now-v[2] < .5}
             observations = {k: observation_state(k, v[0], v[1], now, time.time()) for k, v in self.observations.items()}
-        preview, quality = [], None
+        preview, image_topics, quality = [], [], None
         # Sampling/logging belongs to this low-rate isolated diagnostics process.
         if now-self.last_metrics >= 1:
             self.last_metrics = now
@@ -416,7 +431,7 @@ class OperatorService:
                         guidance='Inspect current diagnostics and native blocked reasons; independent recovery remains authoritative',
                         classification='observed' if entry['valid'] else 'unavailable')
                     self.last_logged[topic] = serialized
-        if self.view == 'raw' and self.dataset and all(k in images for k in IMAGE_VIEWS['raw']):
+        if self.view == 'raw' and self.assess_board and self.dataset and all(k in images for k in IMAGE_VIEWS['raw']):
             left, right = [images[k] for k in IMAGE_VIEWS['raw']]
             quality, lp, rp = self.dataset.assess(left[0], right[0], left[1], right[1])
             try:
@@ -425,6 +440,7 @@ class OperatorService:
                 quality['reasons'].append(str(error))
                 quality['accepted'] = False
             preview = [image_packet(lp), image_packet(rp)]
+            image_topics = list(IMAGE_VIEWS['raw'])
             if self.auto_capture and quality['accepted'] and now-self.last_auto >= 2:
                 try:
                     self.pair()  # Validate the current acquisition identity and configuration.
@@ -435,7 +451,8 @@ class OperatorService:
                     quality['reasons'].append(str(error))
                     quality['accepted'] = False
         else:
-            preview = [image_packet(images[k][0]) for k in IMAGE_VIEWS.get(self.view, ()) if k in images]
+            image_topics = [k for k in IMAGE_VIEWS.get(self.view, ()) if k in images]
+            preview = [image_packet(images[k][0]) for k in image_topics]
         solve = None
         if self.solve:
             if self.solve.done():
@@ -449,7 +466,9 @@ class OperatorService:
         if self.dataset:
             dataset = {key: value for key, value in self.dataset.data.items() if key != 'pairs'}
             dataset['pairs'] = [{'id': pair['id']} for pair in self.dataset.data['pairs']]
-        return {'view': self.view, 'images': preview, 'quality': quality,
+        return {'view': self.view, 'spatial': self.spatial_enabled, 'assess_board': self.assess_board,
+                'auto_capture': self.auto_capture, 'images': preview, 'quality': quality,
+                'image_topics': image_topics,
                 'dataset': dataset, 'resources': self.resource_metrics,
                 'observations': observations, 'solve': solve, 'remote_unix': time.time()}
 
@@ -503,18 +522,22 @@ def main():
     rclpy.init(args=ros_arguments)
     node = rclpy.create_node('operator_diagnostics_adapter')
     bridge = CvBridge()
-    subscriptions = []
+    subscriptions = {}
     service = OperatorService(args.data, args.config)
     def receive_image(topic, message):
         service.image(topic, bridge.imgmsg_to_cv2(message, desired_encoding='passthrough'),
                       message.header.stamp.sec + message.header.stamp.nanosec * 1e-9, message.header.frame_id)
     def set_view(view):
-        for sub in subscriptions:
-            node.destroy_subscription(sub)
-        subscriptions.clear()
+        cloud_topics = ('perception/occupied_points', 'mapping/occupied_voxels')
+        desired = set(IMAGE_VIEWS.get(view, ()))
+        if service.spatial_enabled:
+            desired.update(cloud_topics)
+        for topic in set(subscriptions)-desired:
+            node.destroy_subscription(subscriptions.pop(topic))
         for topic in IMAGE_VIEWS.get(view, ()):
-            subscriptions.append(node.create_subscription(Image, topic, lambda m, t=topic: receive_image(t, m), qos_profile_sensor_data))
-        if view == 'spatial':
+            if topic not in subscriptions:
+                subscriptions[topic] = node.create_subscription(Image, topic, lambda m, t=topic: receive_image(t, m), qos_profile_sensor_data)
+        if service.spatial_enabled:
             def cloud(message, topic):
                 # Bounded diagnostic sample; native authoritative map remains intact.
                 offsets = {field.name: field.offset for field in message.fields}
@@ -534,8 +557,9 @@ def main():
                     for key in ('x', 'y', 'z')], axis=1)
                 points = points[np.isfinite(points).all(axis=1)]
                 service.observation(topic, dict(frame=message.header.frame_id, header=message_to_ordereddict(message.header), points=points.tolist(), source_count=count))
-            for topic in ('perception/occupied_points', 'mapping/occupied_voxels'):
-                subscriptions.append(node.create_subscription(PointCloud2, topic, lambda m, t=topic: cloud(m, t), qos_profile_sensor_data))
+            for topic in cloud_topics:
+                if topic not in subscriptions:
+                    subscriptions[topic] = node.create_subscription(PointCloud2, topic, lambda m, t=topic: cloud(m, t), qos_profile_sensor_data)
     service.subscribe = set_view
     for topic, kind in (('flight/status', String), ('flight/onboard_health', String),
                         ('mission/status', String), ('perception/diagnostics', DiagnosticArray),

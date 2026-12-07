@@ -83,6 +83,29 @@ def atomic_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
+def validate_acquisition_settings(values):
+    """Shared camera-only validation; preview does not need a checkerboard."""
+    left, right = values['left_camera_id'], values['right_camera_id']
+    for identity in (left, right):
+        if (not isinstance(identity, str) or
+                str(Path(identity).parent) not in ('/dev/v4l/by-id', '/dev/v4l/by-path') or
+                Path(identity).name in ('', '.', '..') or 'UNCONFIGURED' in identity or
+                any(c in identity for c in ',\n\r\0')):
+            raise ValueError('Select persistent /dev/v4l/by-id or by-path camera identities')
+    if left == right:
+        raise ValueError('Left and right camera identities must differ')
+    for name in ('width', 'height'):
+        if type(values[name]) is not int or not 16 <= values[name] <= 4096:
+            raise ValueError(f'{name} must be an integer between 16 and 4096')
+    fps = values['fps']
+    if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not math.isfinite(fps) or not 0 < fps <= 240:
+        raise ValueError('fps must be finite and in (0, 240]')
+    format = values['pixel_format']
+    if not isinstance(format, str) or len(format) != 4 or not format.isascii():
+        raise ValueError('Pixel format must have four ASCII characters, e.g. MJPG')
+    return values
+
+
 @dataclass(frozen=True)
 class CaptureSettings:
     left_camera_id: str
@@ -103,28 +126,18 @@ class CaptureSettings:
     maximum_rectification_rms_px: float = 1.
 
     def __post_init__(self):
-        for identity in (self.left_camera_id, self.right_camera_id):
-            if (not isinstance(identity, str) or
-                    str(Path(identity).parent) not in ('/dev/v4l/by-id', '/dev/v4l/by-path') or
-                    Path(identity).name in ('', '.', '..') or 'UNCONFIGURED' in identity or
-                    any(c in identity for c in ',\n\r\0')):
-                raise ValueError('Select persistent /dev/v4l/by-id or by-path camera identities')
-        if self.left_camera_id == self.right_camera_id:
-            raise ValueError('Left and right camera identities must differ')
-        for name, low, high in (('columns', 2, 30), ('rows', 2, 30), ('width', 16, 4096),
-                                ('height', 16, 4096), ('required_count', 8, 1000)):
+        validate_acquisition_settings(asdict(self))
+        for name, low, high in (('columns', 2, 30), ('rows', 2, 30), ('required_count', 8, 1000)):
             value = getattr(self, name)
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f'{name} must be an integer between {low} and {high}')
-        for name, low, high in (('square_m', 0, 1), ('fps', 0, 240),
+        for name, low, high in (('square_m', 0, 1),
                                 ('pair_tolerance_s', 0, .1), ('minimum_sharpness', 0, 100000),
                                 ('minimum_coverage', 0, 1), ('maximum_clipped_fraction', 0, 1),
                                 ('minimum_pose_distance', 0, 1), ('maximum_rectification_rms_px', 0, 10)):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not low < value <= high:
                 raise ValueError(f'{name} must be finite and in ({low}, {high}]')
-        if not isinstance(self.pixel_format, str) or len(self.pixel_format) != 4 or not self.pixel_format.isascii():
-            raise ValueError('Pixel format must have four ASCII characters, e.g. MJPG')
 
 
 def validate_acquisition(settings, values):

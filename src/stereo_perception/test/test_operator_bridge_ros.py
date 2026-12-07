@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-pytest.importorskip('rclpy')
+rclpy = pytest.importorskip('rclpy')
 
 
 def test_actual_ros_bridge_selective_depth_failure_reconnect_and_export(tmp_path):
@@ -24,6 +24,12 @@ def test_actual_ros_bridge_selective_depth_failure_reconnect_and_export(tmp_path
     native = subprocess.Popen([executable, '--ros-args', '-p', 'mode:=synthetic', '-p', 'frame_rate:=10.0',
         '-p', 'diagnostic_frame_rate:=5.0'], env=environment, stdout=native_log, stderr=subprocess.STDOUT)
     service = None
+    context = rclpy.Context()
+    rclpy.init(context=context, domain_id=int(environment['ROS_DOMAIN_ID']))
+    graph = rclpy.create_node('dashboard_subscription_observer', context=context)
+    from rclpy.executors import SingleThreadedExecutor
+    graph_executor = SingleThreadedExecutor(context=context)
+    graph_executor.add_node(graph)
     received = queue.Queue(64)
     pause_reader = threading.Event()
 
@@ -56,6 +62,7 @@ def test_actual_ros_bridge_selective_depth_failure_reconnect_and_export(tmp_path
         deadline = time.monotonic()+seconds
         while time.monotonic()<deadline:
             assert service.poll() is None, (tmp_path/'bridge.log').read_text()
+            graph_executor.spin_once(timeout_sec=0)
             try:
                 packet = received.get(timeout=.2)
             except queue.Empty:
@@ -70,9 +77,22 @@ def test_actual_ros_bridge_selective_depth_failure_reconnect_and_export(tmp_path
         packet = wait_for(lambda p: any(r.get('id')==hello for r in p.get('replies', [])))
         assert packet['replies'][0]['result']['service'] == 'non-actuating operator maintenance'
         assert packet['snapshot']['images'] == []
-        request('view', view='depth')
-        packet = wait_for(lambda p: bool(p.get('snapshot', {}).get('images')))
+        request('view', view='depth', spatial=True, assess_board=False)
+        def simultaneous(packet):
+            snapshot = packet.get('snapshot', {})
+            cloud = snapshot.get('observations', {}).get('perception/occupied_points', {})
+            return bool(snapshot.get('images') and cloud.get('valid') and cloud.get('value', {}).get('points'))
+        packet = wait_for(simultaneous)
         assert base64.b64decode(packet['snapshot']['images'][0]).startswith(b'\xff\xd8')
+        wait_for(lambda _: graph.count_subscribers('stereo/depth') == 1
+                 and graph.count_subscribers('perception/occupied_points') == 1)
+        assert graph.count_subscribers('stereo/depth') == 1
+        assert graph.count_subscribers('perception/occupied_points') == 1
+        for _ in range(3):
+            repeated = request('view', view='depth', spatial=True, assess_board=False)
+            wait_for(lambda p: any(r.get('id')==repeated for r in p.get('replies', [])))
+        assert graph.count_subscribers('stereo/depth') == 1
+        assert graph.count_subscribers('perception/occupied_points') == 1
         measured = request('depth_sample', x=160, y=120, expected_m=2.)
         packet = wait_for(lambda p: any(r.get('id')==measured for r in p.get('replies', [])))
         reply = next(r for r in packet['replies'] if r['id']==measured)
@@ -102,6 +122,7 @@ def test_actual_ros_bridge_selective_depth_failure_reconnect_and_export(tmp_path
         assert 'Unsupported' in next(r for r in packet['replies'] if r['id']==rejected)['error']
         request('view', view='none')
         wait_for(lambda p: p.get('snapshot', {}).get('view')=='none' and not p['snapshot']['images'])
+        wait_for(lambda p: graph.count_subscribers('stereo/depth') == 0 and graph.count_subscribers('perception/occupied_points') == 0)
         request('view', view='depth')
         wait_for(lambda p: bool(p.get('snapshot', {}).get('images')))
         native.terminate()
@@ -128,3 +149,6 @@ def test_actual_ros_bridge_selective_depth_failure_reconnect_and_export(tmp_path
                 process.wait(timeout=5)
         native_log.close()
         bridge_log.close()
+        graph_executor.shutdown()
+        graph.destroy_node()
+        rclpy.shutdown(context=context)

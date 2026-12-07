@@ -93,6 +93,19 @@ def run(root, scenario):
             wait('live simulated sensor and controller observations', lambda: status and plant and estimates)
             spin(3)
             assert plant and not any(p['armed'] or p['rc_frames'] for p in plant), 'startup sent RC/armed'
+            if scenario == 'telemetry':
+                # Dashboard telemetry needs no ENABLE/ARM/TAKEOFF or flight readiness.
+                wait('fresh controller battery measurement', lambda:
+                     status[-1].get('battery_voltage_valid') is True and
+                     10. <= status[-1].get('battery_voltage_v', 0) <= 13.)
+                faults.publish(String(data=json.dumps(dict(fault='serial_loss', enabled=True))))
+                wait('stale battery measurement withdrawn', lambda:
+                     status[-1].get('battery_voltage_valid') is False and
+                     status[-1].get('battery_voltage_v') is None, 3)
+                assert not any(p['armed'] or p['rc_frames'] for p in plant), 'telemetry emitted actuator output'
+                checkpoints.append('read-only telemetry never enables actuator output')
+                result['passed'] = True
+                return result
             send('ENABLE')
             wait('commissioned simulated readiness', lambda: status and status[-1]['ready'])
             assert any(e['valid'] and not e['ground_truth'] for e in estimates), 'no independent fused estimate'
@@ -171,7 +184,7 @@ def main():
     import rclpy
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--scenarios', nargs='+', choices=['lifecycle', 'operator_loss', 'serial_loss', 'low_battery'],
+    parser.add_argument('--scenarios', nargs='+', choices=['lifecycle', 'operator_loss', 'serial_loss', 'low_battery', 'telemetry'],
                         default=['lifecycle', 'operator_loss', 'serial_loss', 'low_battery'])
     args = parser.parse_args()
     rclpy.init()

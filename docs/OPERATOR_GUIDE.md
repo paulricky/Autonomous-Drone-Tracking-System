@@ -129,6 +129,9 @@ Reconnect after replacing/stopping its container. The connection report contains
 configuration revision, session identifier and available datasets; use Pi
 `status` for source/image/container provenance. SSH maintenance freshness and
 flight UDP freshness are separate observations.
+Keep Mac and Pi system clocks synchronized. Diagnostic snapshots more than one
+second old (including transport delay) are hidden; a newly received queued
+snapshot does not make an old measurement current.
 
 ## Interactive stereo calibration
 
@@ -144,8 +147,9 @@ combined width by the number of squares, and convert millimetres to metres by
 dividing by 1000. Printing scale can change the real square size. Keep the board
 flat; do not substitute a nominal file dimension for its measured print.
 
-The current preview-start button reads the full capture form, including square
-width, so fill the form before starting preview. The primary sequence is:
+Acquisition-only preview requires camera identities, resolution, frame rate and
+pixel format; checkerboard dimensions and square width are needed only when
+creating a capture dataset. The primary sequence is:
 
 1. In **Connection**, start acquisition-only preview and connect maintenance.
    It launches only the native UVC acquisition node, without calibration,
@@ -154,11 +158,14 @@ width, so fill the form before starting preview. The primary sequence is:
 2. Return to **Stereo calibration** and choose **Create dataset**, using a
    descriptive persistent dataset name. Select **Live stereo**. Both cameras
    must show current images before any capture. Creation starts paused;
-   choose **Resume capture** when ready.
+   choose **Resume capture** when ready. Settings collapse to leave room for
+   both previews; **Show / hide settings** reopens the form.
 3. Hold the entire board visible in both views. Corner overlays and the quality
    panel report board detection, sharpness, clipped exposure, coverage,
    host-receipt skew and rejection reasons. Resolve each reason rather than
-   repeatedly capturing an unchanged pose. Hold still while pairing.
+   repeatedly capturing an unchanged pose. The progress bar shows accepted
+   pairs, dataset state and automatic-capture status. The last manual capture
+   result remains separate from the next-pair assessment. Hold still while pairing.
 4. Choose **Capture pair**, or **Auto capture** for criteria-based capture
    at most once every two seconds. Move across image regions, change distance
    and tilt between accepted pairs. Repetitive poses are rejected. Receipt
@@ -326,11 +333,27 @@ Native controller preflight and authorization are authoritative. Missing
 inhibition telemetry does not prove output enabled or disabled; inspect the
 specific result. Configuration changes can invalidate earlier evidence.
 
-The **Flight dashboard** keeps webcam/landmarks, pointing state, controller
-reports, navigation status, last acknowledgement and telemetry age together.
+The **Flight dashboard** simultaneously shows the existing webcam/landmarks,
+selected forward images and a spatial view of valid map-frame pose, occupied
+space and trajectories. Select Raw, Rectified, Depth, Disparity or None above
+the forward view. Depth requires calibrated production perception. The spatial
+view remains subscribed while the dashboard is open; detailed inspection stays
+in Diagnostics. Switching views reuses subscriptions and does not start another
+camera, hand tracker or perception pipeline.
+
+Measurement tiles show current mode, authorization, observed arming/inhibition,
+battery voltage (or explicitly labeled UPS voltage), map Z, speed, map yaw,
+authenticated UDP round-trip time, telemetry age and elapsed operator-session
+time. Map Z is not height above ground, map yaw is not a compass bearing, and
+operation elapsed is not verified flight time. Native MSP battery voltage is
+withdrawn when controller identity/connection or the analog measurement expires.
+Health/recovery, navigation, tracking confidence/loss, acknowledgement and a
+bounded list of timestamped state changes remain alongside the visualizations.
+Pointing-reference controls and structured details can be expanded as needed.
 The warning banner and existing command buttons remain accessible on every tab.
 Arming/inhibition/localization data require fresh reports; unknown values remain
-unavailable/unverified. No physically verified flight timer is provided.
+unavailable/unverified. Simulated evidence is labeled; an observed emergency
+latch and last observed fault remain visible across connection loss.
 
 Start **webcam / hand tracking** independently. For a new pointing reference,
 capture independently established map **+X**, **+Y** and **+Z** directions while

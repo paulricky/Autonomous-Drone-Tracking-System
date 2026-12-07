@@ -227,8 +227,10 @@ class CleanflightAdapter final : public rclcpp::Node {
     }
     if (auto imu = msp::decode_raw_imu(p))
       publish_imu(*imu, t);
-    if (auto analog = msp::decode_analog(p))
+    if (auto analog = msp::decode_analog(p)) {
       observation_.battery_voltage = analog->battery_raw * .1;
+      battery_time_ = t;
+    }
   }
   void publish_imu(const msp::RawImu& raw, double t) {
     if (t - attitude_time_ > profile_.control.feedback_max_age || configuration_fault_ ||
@@ -329,12 +331,19 @@ class CleanflightAdapter final : public rclcpp::Node {
     std_msgs::msg::Bool active;
     active.data = result.navigation_active && (output_enabled_ || simulation_);
     active_->publish(active);
+    const bool battery_valid = feedback_.connected && feedback_.identity_verified &&
+                               t - battery_time_ <= profile_.control.feedback_max_age &&
+                               observation_.battery_voltage > 0;
     flight::Json report{
         {"backend", "cleanflight_msp"},
         {"simulated", simulation_},
         {"hardware_output_enabled", output_enabled_},
         {"ready", result.ready && (output_enabled_ || simulation_)},
         {"connected", feedback_.connected},
+        {"battery_voltage_valid", battery_valid},
+        {"battery_voltage_v",
+         battery_valid ? flight::Json(observation_.battery_voltage) : flight::Json(nullptr)},
+        {"battery_age_s", t - battery_time_},
         {"identity_verified", feedback_.identity_verified},
         {"parameters_verified", feedback_.settings_verified},
         {"pilot_enabled", feedback_.pilot_enabled},
@@ -387,6 +396,7 @@ class CleanflightAdapter final : public rclcpp::Node {
   bool output_enabled_{}, simulation_{}, configuration_fault_{}, authorization_live_{},
       power_healthy_{};
   double power_stamp_{-1e9};
+  double battery_time_{-1e9};
   double pending_time_{}, reconnect_time_{}, attitude_time_{-1e9}, ack_time_{}, last_write_{},
       last_status_{};
   double authorization_time_{-1e9}, last_odometry_stamp_{};
