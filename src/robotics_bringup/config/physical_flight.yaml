@@ -13,7 +13,7 @@ uvc_stereo:
     pixel_format: ''
     exposure: -1.0
     gain: -1.0
-    expected_baseline_m: 0.055
+    expected_baseline_m: 0.0565  # historical reference; remeasure before commissioning
     baseline_tolerance_m: 0.0
     receipt_to_exposure_s: 0.0
 stereo_perception:
@@ -38,7 +38,7 @@ stereo_perception:
     - 0.0
     - 0.0
     fusion_enabled: true
-    expected_baseline_m: 0.055
+    expected_baseline_m: 0.0565  # historical reference; remeasure before commissioning
     baseline_tolerance_m: 0.0
     visual_position_variance: 0.0
     visual_attitude_variance: 0.0

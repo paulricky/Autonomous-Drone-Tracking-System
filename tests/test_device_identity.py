@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import yaml
+
 
 spec = importlib.util.spec_from_file_location(
     "hardware_config", Path(__file__).parents[1] /
@@ -16,6 +18,62 @@ spec.loader.exec_module(hardware)
 
 
 class DeviceIdentityTest(unittest.TestCase):
+    def test_configuration_schema_legacy_migration_and_future_rejection(self):
+        self.assertEqual(hardware.configuration_schema({}), 0)
+        self.assertEqual(hardware.configuration_schema({'deployment': {'ros__parameters': {'configuration_schema_version': 1}}}), 1)
+        for value in (True, -1, 2, '1', None):
+            with self.subTest(version=value), self.assertRaisesRegex(ValueError, 'configuration schema'):
+                hardware.configuration_schema({'deployment': {'ros__parameters': {'configuration_schema_version': value}}})
+        with patch.object(hardware, 'validate_device') as device:
+            with self.assertRaisesRegex(ValueError, 'configuration schema'):
+                hardware.validate_camera_preview({'deployment': {'ros__parameters': {'configuration_schema_version': 999}}})
+            device.assert_not_called()
+    def preview_config(self):
+        return {"uvc_stereo": {"ros__parameters": {
+            "left_device": "/dev/v4l/by-path/usb-0:1.0-left",
+            "right_device": "/dev/v4l/by-path/usb-0:1.2-right",
+            "width": 640, "height": 480, "fps": 100.0, "pixel_format": "MJPG",
+            "timestamp_policy": "host_monotonic_receipt_ros_mapped"}}}
+
+    def test_preview_before_calibration_is_exclusive_and_requires_valid_acquisition(self):
+        config = self.preview_config()
+        with patch.object(hardware, "validate_device", side_effect=[19, 21]):
+            self.assertEqual(hardware.validate_camera_preview(config), [])
+        with patch.object(hardware, "validate_device", return_value=19):
+            with self.assertRaisesRegex(ValueError, "same camera"):
+                hardware.validate_camera_preview(config)
+        for key, value in (("width", True), ("height", 0), ("fps", float("nan")),
+                           ("fps", 241), ("pixel_format", "MJPEG"),
+                           ("use_sim_time", True), ("timestamp_policy", "hardware_synced")):
+            config = self.preview_config()
+            config["uvc_stereo"]["ros__parameters"][key] = value
+            with self.subTest(key=key, value=value), patch.object(hardware, "validate_device", side_effect=[19, 21]):
+                with self.assertRaises(ValueError):
+                    hardware.validate_camera_preview(config)
+
+    def test_file_validation_works_without_ros_and_preview_never_enables_control(self):
+        import tempfile
+        config = self.preview_config()
+        config["uvc_stereo"]["ros__parameters"]["calibration_mode"] = True
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as stream:
+            yaml.safe_dump(config, stream)
+            stream.flush()
+            with patch.object(hardware, "validate_device", side_effect=[19, 21]):
+                self.assertEqual(hardware.validate_file(stream.name, cameras=True, calibration_preview=True), [])
+            with self.assertRaisesRegex(ValueError, "restricted to isolated"):
+                hardware.validate_file(stream.name, cameras=True)
+            with self.assertRaisesRegex(ValueError, "cannot start telemetry"):
+                hardware.validate_file(stream.name, calibration_preview=True, telemetry=True)
+
+    def test_measured_baseline_is_not_hardcoded_and_requires_uncertainty(self):
+        camera = {"expected_baseline_m": .0565, "baseline_tolerance_m": .001}
+        self.assertIsNone(hardware.validate_stereo_baseline(camera, dict(camera)))
+        for change in ({"expected_baseline_m": .055}, {"baseline_tolerance_m": 0},
+                       {"expected_baseline_m": float("nan")}, {"baseline_tolerance_m": .04}):
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(ValueError, "measured baseline"):
+                    hardware.validate_stereo_baseline({**camera, **change}, dict(camera))
+
     def test_colon_names_and_distinct_character_devices(self):
         left = "/dev/v4l/by-path/platform-usb-0:1.0-video-index0"
         right = "/dev/v4l/by-path/platform-usb-0:1.2-video-index0"

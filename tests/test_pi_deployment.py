@@ -28,19 +28,40 @@ class PiDeploymentTest(unittest.TestCase):
                         ROBOTICS_DATA_DIR=str(self.root / "data"),
                         MOCK_DOCKER_LOG=str(self.log), MOCK_ARCH="aarch64", MOCK_DAEMON="arm64")
         self.executable("uname", '#!/bin/sh\ncase "$1" in -s) echo "${MOCK_OS:-Linux}";; -m) echo "$MOCK_ARCH";; *) echo Linux "$MOCK_ARCH";; esac\n')
-        self.executable("git", '#!/bin/sh\nif [ "$1" = rev-parse ]; then echo fixture-revision; fi\n')
+        self.executable("git", '#!/bin/sh\ncase "$1" in rev-parse) echo fixture-revision;; hash-object) cat >/dev/null; echo fixture-fingerprint;; esac\n')
         self.executable("docker", '''#!/usr/bin/env python3
 import json, os, sys
+from pathlib import Path
 a = sys.argv[1:]
 with open(os.environ["MOCK_DOCKER_LOG"], "a") as f: f.write(json.dumps(a) + "\\n")
+state_file = Path(os.environ["MOCK_DOCKER_LOG"] + ".state")
+state = json.loads(state_file.read_text()) if state_file.exists() else {}
+if os.environ.get("MOCK_EXISTS") and not state_file.exists():
+    state["robotics-stack"] = {"image": os.environ.get("MOCK_EXISTING_IMAGE", "sha256:current"), "running": os.environ.get("MOCK_WAS_RUNNING", "1") == "1"}
+hardware = os.environ.get("MOCK_RUNNING_HARDWARE")
+if hardware: state[hardware] = {"image": "sha256:current", "running": True}
+def save(): state_file.write_text(json.dumps(state))
 if a[0] == "info": print(os.environ["MOCK_DAEMON"])
-elif a[:2] == ["image", "inspect"]: print("sha256:current")
+elif a[:2] == ["image", "inspect"]:
+    if "robotics.source.fingerprint" in " ".join(a): print(os.environ.get("MOCK_IMAGE_FINGERPRINT", "fixture-fingerprint"))
+    else: print("sha256:current")
 elif a[:2] == ["container", "inspect"]:
-    if not os.environ.get("MOCK_EXISTS"): sys.exit(1)
-    print(os.environ.get("MOCK_EXISTING_IMAGE", "sha256:current"))
+    if a[-1] not in state: sys.exit(1)
+    item = state[a[-1]]
+    if "{{.State.Running}}" in a: print(str(item["running"]).lower())
+    else: print(item["image"])
 elif a[0] == "build":
     print("mock build evidence")
     sys.exit(int(os.environ.get("MOCK_BUILD_STATUS", "0")))
+elif a[0] == "run":
+    if os.environ.get("MOCK_RUN_STATUS"): sys.exit(int(os.environ["MOCK_RUN_STATUS"]))
+    if "--name" in a and "--rm" not in a:
+        state[a[a.index("--name") + 1]] = {"image": "sha256:current", "running": not os.environ.get("MOCK_RUN_EXITED")}
+        save()
+elif a[0] == "rename": state[a[2]] = state.pop(a[1]); save()
+elif a[0] == "stop": state[a[-1]]["running"] = False; save()
+elif a[0] == "start": state[a[-1]]["running"] = True; save()
+elif a[0] == "rm": state.pop(a[-1], None); save()
 ''')
 
     def executable(self, name, text):
@@ -213,6 +234,120 @@ else:
         logs = list((self.root / "data/logs").glob("build_*.log"))
         self.assertEqual(len(logs), 1)
         self.assertIn("mock build evidence", logs[0].read_text())
+        self.assertIn("SOURCE_REVISION=fixture-revision", build)
+        self.assertIn("SOURCE_FINGERPRINT=fixture-fingerprint", build)
+
+    def test_preview_is_exclusive_acquisition_only_with_persistent_workflow_data(self):
+        self.fixture_devices()
+        result = self.run_script("preview", "640", "480", "100", "MJPG")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = self.calls()[-1]
+        self.assertIn("-d", run)
+        self.assertIn("robotics-preview", run)
+        self.assertIn("max-size=10m", run)
+        self.assertIn("max-file=3", run)
+        self.assert_mappings(run, ("LEFT_CAMERA_DEVICE", "RIGHT_CAMERA_DEVICE"))
+        self.assertIn(f"type=bind,src={self.root}/data/config,dst=/var/lib/robotics/config", run)
+        self.assertIn(f"type=bind,src={self.root}/data/calibration,dst=/var/lib/robotics/calibration", run)
+        self.assertIn(f"type=bind,src={self.root}/data/operations,dst=/var/lib/robotics/operations", run)
+        self.assertIn("width:=640", run)
+        self.assertIn("fps:=100", run)
+        self.assertIn("pixel_format:=MJPG", run)
+        self.assertIn("camera_preview.launch.py", " ".join(run))
+        self.assertNotIn("flight", " ".join(run[-8:]))
+        again = self.run_script("preview", "640", "480", "100", "MJPG")
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn("ownership conflict", again.stderr)
+        self.assertEqual(sum(call[0] == "run" for call in self.calls()), 1)
+
+    def test_preview_rejects_invalid_configuration_before_device_or_docker_access(self):
+        for width, height, fps, pixel in (("0", "480", "20", ""), ("640", "480", "0", ""),
+                                          ("640", "480", "241", ""), ("640", "480", "20", "MJPEG")):
+            with self.subTest(values=(width, height, fps, pixel)):
+                self.env.update(LEFT_CAMERA_DEVICE="/dev/v4l/by-id/left", RIGHT_CAMERA_DEVICE="/dev/v4l/by-id/right")
+                result = self.run_script("preview", width, height, fps, pixel)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.calls())
+
+    def test_calibrated_diagnostics_uses_existing_validated_camera_launch_without_controller(self):
+        self.fixture_devices()
+        result = self.run_script("perception")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = self.calls()[-1]
+        self.assertIn("-d", run)
+        self.assertIn("robotics-preview", run)
+        self.assert_mappings(run, ("LEFT_CAMERA_DEVICE", "RIGHT_CAMERA_DEVICE"))
+        self.assertIn("uvc_stereo.launch.py config:=/var/lib/robotics/config/hardware.yaml", run[-1])
+        self.assertIn(f"type=bind,src={self.root}/data/config,dst=/var/lib/robotics/config,readonly", run)
+        self.assertIn(f"type=bind,src={self.root}/data/calibration,dst=/var/lib/robotics/calibration,readonly", run)
+        self.assertIn(f"type=bind,src={self.root}/data/operations,dst=/var/lib/robotics/operations", run)
+        self.assertNotIn("--privileged", run)
+        self.assertFalse(any("flight_controller" in arg or "cleanflight" in arg for arg in run))
+
+    def test_update_retains_previous_diagnostics_and_restores_measured_configuration(self):
+        self.env.update(MOCK_EXISTS="1", MOCK_EXISTING_IMAGE="sha256:previous")
+        config = self.root / "data/config/hardware.yaml"
+        config.parent.mkdir(parents=True)
+        config.write_text("measured: original\n")
+        calibration = self.root / "data/calibration/accepted.yaml"
+        calibration.parent.mkdir()
+        calibration.write_text("physical calibration evidence\n")
+        operation = self.root / "data/operations/evidence.json"
+        operation.parent.mkdir()
+        operation.write_text('{"recorded": "operator measurement"}\n')
+        result = self.run_script("update")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["rename", "robotics-stack", "robotics-stack-rollback"], self.calls())
+        self.assertFalse(any(call[0] == "rm" for call in self.calls()))
+        snapshot = Path((self.root / "data/rollback-snapshot").read_text().strip())
+        self.assertEqual((snapshot / "config/hardware.yaml").read_text(), "measured: original\n")
+        config.write_text("measured: changed\n")
+        self.assertEqual(self.run_script("rollback").returncode, 0)
+        self.assertEqual(config.read_text(), "measured: original\n")
+        self.assertEqual((snapshot / "config-before-restore/hardware.yaml").read_text(), "measured: changed\n")
+        self.assertEqual(calibration.read_text(), "physical calibration evidence\n")
+        self.assertEqual(operation.read_text(), '{"recorded": "operator measurement"}\n')
+        state = json.loads(Path(str(self.log) + ".state").read_text())
+        self.assertEqual(state["robotics-stack"], {"image": "sha256:previous", "running": True})
+        self.assertNotIn("robotics-stack-flight", state)
+
+    def test_failed_replacement_restores_previous_running_diagnostics(self):
+        self.env.update(MOCK_EXISTS="1", MOCK_EXISTING_IMAGE="sha256:previous", MOCK_RUN_STATUS="7")
+        result = self.run_script("update")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("restoring previous", result.stderr)
+        state = json.loads(Path(str(self.log) + ".state").read_text())
+        self.assertEqual(state["robotics-stack"], {"image": "sha256:previous", "running": True})
+        self.assertNotIn("robotics-stack-rollback", state)
+
+    def test_early_replacement_exit_preserves_previously_stopped_state(self):
+        self.env.update(MOCK_EXISTS="1", MOCK_EXISTING_IMAGE="sha256:previous", MOCK_RUN_EXITED="1", MOCK_WAS_RUNNING="0")
+        result = self.run_script("update")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exited during startup", result.stderr)
+        state = json.loads(Path(str(self.log) + ".state").read_text())
+        self.assertEqual(state["robotics-stack"], {"image": "sha256:previous", "running": False})
+        self.assertFalse(any(call[0] == "start" for call in self.calls()))
+
+    def test_update_and_rollback_never_stop_or_restart_hardware_applications(self):
+        for command in ("update", "rollback", "accept-update"):
+            with self.subTest(command=command):
+                self.env["MOCK_RUNNING_HARDWARE"] = "robotics-stack-flight"
+                result = self.run_script(command)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("operator-controlled hardware application", result.stderr)
+                self.assertFalse(any(call[0] in ("stop", "start", "run", "rm", "build") for call in self.calls()))
+
+    def test_status_detects_stale_source_and_stale_running_container(self):
+        self.assertEqual(self.run_script("status").returncode, 0)
+        self.env["MOCK_IMAGE_FINGERPRINT"] = "old-source"
+        result = self.run_script("status")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match current production source", result.stderr)
+        self.env.update(MOCK_EXISTS="1", MOCK_EXISTING_IMAGE="sha256:old")
+        result = self.run_script("status")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differs from selected image", result.stderr)
 
     def test_mismatched_architecture_never_builds(self):
         self.env["MOCK_DAEMON"] = "amd64"
@@ -234,7 +369,10 @@ else:
         run = next(call for call in self.calls() if call[0] == "run")
         self.assertIn("--init", run)
         self.assertNotIn("--device", run)
+        self.assertIn("max-size=10m", run)
+        self.assertIn("max-file=3", run)
         self.assertIn(f"type=bind,src={self.root}/data/config,dst=/var/lib/robotics/config,readonly", run)
+        self.assertIn(f"type=bind,src={self.root}/data/operations,dst=/var/lib/robotics/operations", run)
 
     def test_stale_container_image_cannot_silently_start(self):
         self.env.update(MOCK_EXISTS="1", MOCK_EXISTING_IMAGE="sha256:old")

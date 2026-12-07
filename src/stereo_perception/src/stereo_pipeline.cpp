@@ -127,6 +127,9 @@ bool StereoCalibration::valid(std::string* reason) const {
   };
   if (image_size.width <= 0 || image_size.height <= 0)
     return fail("invalid image size");
+  if (!std::isfinite(acquisition_fps) || acquisition_fps < 0 || acquisition_fps > 240 ||
+      (!pixel_format.empty() && pixel_format.size() != 4))
+    return fail("invalid acquisition metadata");
   for (const auto& m : {k_left, k_right, rotation, r_left, r_right})
     if (m.size() != cv::Size(3, 3) || m.type() != CV_64F || !cv::checkRange(m))
       return fail("invalid 3x3 calibration matrix");
@@ -150,18 +153,35 @@ bool StereoCalibration::valid(std::string* reason) const {
         std::abs(k.at<double>(2, 2) - 1) > 1e-6 || std::abs(k.at<double>(2, 0)) > 1e-6 ||
         std::abs(k.at<double>(2, 1)) > 1e-6)
       return fail("invalid intrinsic matrix convention");
-  if (cv::norm(rotation * rotation.t() - cv::Mat::eye(3, 3, CV_64F)) > 1e-3)
-    return fail("non-orthonormal stereo rotation");
+  for (const auto& r : {rotation, r_left, r_right})
+    if (std::abs(cv::determinant(r) - 1) > 1e-3 ||
+        cv::norm(r * r.t() - cv::Mat::eye(3, 3, CV_64F)) > 1e-3)
+      return fail("non-orthonormal stereo or rectification rotation");
   if ((!left_camera_id.empty() || !right_camera_id.empty()) &&
       (left_camera_id.empty() || right_camera_id.empty() || left_camera_id == right_camera_id))
     return fail("invalid camera identity metadata");
-  if (std::abs(q.at<double>(3, 2)) < 1e-12)
-    return fail("invalid stereo reprojection geometry");
+  // The production matcher searches positive horizontal disparity. Reversed
+  // camera ordering or vertical stereo cannot produce compatible metric depth.
+  if (q.at<double>(3, 2) <= 1e-12 || p_right.at<double>(0, 3) >= 0 ||
+      std::abs(p_left.at<double>(0, 3)) > 1e-6 || std::abs(p_right.at<double>(1, 3)) > 1e-6 ||
+      std::abs(p_left.at<double>(1, 3)) > 1e-6)
+    return fail(
+        "unsupported stereo geometry: require left/right ordering and horizontal positive "
+        "disparity");
   const double q_baseline = 1. / std::abs(q.at<double>(3, 2));
   if (!std::isfinite(q_baseline) ||
       std::abs(q_baseline - baseline()) > std::max(1e-6, baseline() * 1e-3))
     return fail("stereo baseline and Q matrix disagree");
   return true;
+}
+void StereoCalibration::require_acquisition(double fps, const std::string& format) const {
+  if (!std::isfinite(fps) || fps <= 0 || fps > 240 || (!format.empty() && format.size() != 4))
+    throw std::invalid_argument("invalid requested acquisition configuration");
+  if ((acquisition_fps > 0 && std::abs(acquisition_fps - fps) > std::max(1e-6, fps * 1e-6)) ||
+      (!pixel_format.empty() && pixel_format != format))
+    throw std::invalid_argument(
+        "calibration/acquisition FPS or pixel format mismatch; restore calibrated settings or "
+        "recalibrate");
 }
 StereoCalibration StereoCalibration::load(const std::string& path) {
   if (path.empty()) {
@@ -194,6 +214,13 @@ StereoCalibration StereoCalibration::load(const std::string& path) {
   c.provenance = static_cast<std::string>(f["provenance"]);
   c.left_camera_id = static_cast<std::string>(f["left_camera_id"]);
   c.right_camera_id = static_cast<std::string>(f["right_camera_id"]);
+  c.calibration_revision = static_cast<std::string>(f["calibration_revision"]);
+  if (!f["acquisition_fps"].empty()) {
+    if (!f["acquisition_fps"].isReal() && !f["acquisition_fps"].isInt())
+      throw std::runtime_error("invalid calibration acquisition_fps metadata");
+    c.acquisition_fps = static_cast<double>(f["acquisition_fps"]);
+  }
+  c.pixel_format = static_cast<std::string>(f["pixel_format"]);
   std::string reason;
   if (!c.valid(&reason))
     throw std::runtime_error("invalid calibration: " + reason);
@@ -210,6 +237,14 @@ void StereoCalibration::save(const std::string& path) const {
     << p_left << "P_right" << p_right << "Q" << q << "rms_error" << rms_error << "left_rms_error"
     << left_rms_error << "right_rms_error" << right_rms_error << "provenance" << provenance
     << "left_camera_id" << left_camera_id << "right_camera_id" << right_camera_id;
+  // Omit absent optional metadata so a workflow can append measured acquisition
+  // details after the native solver finishes without creating duplicate YAML keys.
+  if (!calibration_revision.empty())
+    f << "calibration_revision" << calibration_revision;
+  if (acquisition_fps > 0)
+    f << "acquisition_fps" << acquisition_fps;
+  if (!pixel_format.empty())
+    f << "pixel_format" << pixel_format;
 }
 StereoCalibration calibrate_chessboard(const std::vector<cv::Mat>& left,
                                        const std::vector<cv::Mat>& right, cv::Size pattern,

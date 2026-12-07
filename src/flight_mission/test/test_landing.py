@@ -226,3 +226,7 @@ def test_readiness_never_certifies_unverified_hardware():
                       "shutdown_authorization", "stereo_camera_operation", "msp_protocol_compatibility"):
         assert results[condition]["result"] == "UNVERIFIED"
     assert all(c["corrective_action"] for c in report["checks"])
+    assert "intentionally inhibited" in results["physical_output_inhibited"]["reason"]
+    for condition in ("command_transformation", "controlled_landing"):
+        assert "implemented" in results[condition]["reason"]
+        assert results[condition]["result"] == "UNVERIFIED"

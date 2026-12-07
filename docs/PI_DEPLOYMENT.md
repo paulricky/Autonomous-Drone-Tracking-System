@@ -47,8 +47,56 @@ release diagnostics image. The release
 Dockerfile uses distribution Python packages, including OpenCV, NumPy, SciPy,
 PyYAML, and Matplotlib, avoiding wheel availability assumptions on ARM64.
 Run `scripts/pi_deploy.sh update` only after reviewing changes. It rebuilds
-and replaces the diagnostics container; calibration, config, and logs remain
-in `deployment_data/`. The script does not enable hardware output.
+and replaces only the diagnostics container; calibration, config, operations
+records and logs remain
+in `deployment_data/`. The previous diagnostics container is retained as
+`robotics-stack-rollback`, with a private measured-configuration snapshot under
+`deployment_data/releases/`. Check `bash scripts/pi_deploy.sh status` and
+`bash scripts/pi_deploy.sh logs`, then use `bash scripts/pi_deploy.sh accept-update`
+to remove the retained container before another update. A failed replacement
+automatically restores the previous diagnostics container and its previous
+running/stopped state. A failed build leaves it untouched.
+
+Use `bash scripts/pi_deploy.sh rollback` to restore the retained diagnostics
+container and its measured configuration. Calibration datasets and logs are
+preserved. The replaced configuration remains in the snapshot's
+`config-before-restore/`, and the displaced container remains stopped for
+inspection. The image tag can still point at the newer build; `status` explicitly
+reports this mismatch, so select the restored immutable image ID with
+`ROBOTICS_IMAGE=sha256:...` when starting it subsequently. Update, rollback and
+acceptance refuse to proceed while a known physical/bench/preview application
+is running. None stops, restores or restarts the physical application.
+
+The image contains the onboard entry point rather than mounting the current
+checkout over tested image code. Builds record the Git revision and a content
+fingerprint covering production source, scripts, Dockerfile and `.dockerignore`,
+including uncommitted/new files. `status` compares this fingerprint and the
+selected image against the actual diagnostics container. It reports source/image
+mismatches as failures, rather than inferring the running revision from a mutable
+tag. Build logs remain under `deployment_data/logs/`; `build-info.txt` records
+the selected build. Inspect actual controller/perception revisions through their
+application status; diagnostics-container provenance does not prove physical
+application execution or flight readiness.
+
+If an update is interrupted after the old container was renamed, run `rollback`.
+If it was interrupted before renaming, the original container remains under
+`robotics-stack`; select its immutable image ID (shown by `docker container
+inspect --format '{{.Image}}' robotics-stack`) with `ROBOTICS_IMAGE` and run
+`start`. This starts diagnostics only. The snapshot reference in
+`deployment_data/rollback-snapshot` identifies the preserved measured settings.
+Never use an update recovery command to restart the physical application.
+
+Container stdout/stderr uses Docker's local log driver with three 10 MiB rotated
+files per container. Files explicitly written under `deployment_data/logs/`,
+calibration datasets and retained release snapshots have separate lifecycles;
+monitor their disk usage and archive reviewed evidence as needed. Docker log
+rotation is not a claim that every persistent diagnostic dataset is bounded.
+
+Ordinary calibration and compatible configuration edits require no image rebuild.
+Restart the dependent camera/physical application explicitly after changing its
+startup settings. Source changes require an image build and container replacement.
+Restoring an older image does not establish compatibility with newer calibration
+or commissioning evidence; the existing runtime validation remains authoritative.
 
 In a provisioned development environment with pytest and PyYAML, the deployment
 regressions run without aircraft hardware:
@@ -74,6 +122,41 @@ colcon test-result --verbose
 ```
 
 ## Identify and calibrate cameras
+
+For the integrated Mac calibration workflow, start only the acquisition preview
+with persistent camera identities and confirmed settings:
+
+```bash
+LEFT_CAMERA_DEVICE=/dev/v4l/by-path/ACTUAL_LEFT_PATH \
+RIGHT_CAMERA_DEVICE=/dev/v4l/by-path/ACTUAL_RIGHT_PATH \
+  bash scripts/pi_deploy.sh preview 640 480 20 MJPG
+```
+
+This detached `robotics-preview` container launches only the native camera
+acquisition node in explicit calibration-preview mode. It requires no existing
+calibration and starts no controller, estimator, planner, tracker or actuator
+process. It publishes the shared raw camera topics for the operator service.
+The preview mounts persistent configuration and calibration writable so the
+guided workflow can save measured settings and datasets; production hardware
+launches retain read-only mounts. Known running preview, bench and physical
+containers are checked before any hardware acquisition to reject competing
+owners. Stop it using `bash scripts/pi_deploy.sh preview-stop` before production
+camera/flight startup. Container checks supplement the native camera ownership
+guards; they do not certify that arbitrary third-party camera viewers are closed.
+
+After calibration and measured mounting configuration are persisted in
+`hardware.yaml`, stop preview and run `bash scripts/pi_deploy.sh perception` with
+the same `LEFT_CAMERA_DEVICE` and `RIGHT_CAMERA_DEVICE` environment variables.
+This starts detached calibrated acquisition/perception in `robotics-preview`
+using the existing validated `uvc_stereo.launch.py`, with calibration/configuration
+read-only and no controller/navigation processes. Reconnect operator maintenance
+to inspect loaded calibration and metric depth. Stop it with `preview-stop`.
+The unified Mac application exposes this as **Start calibrated diagnostics**.
+All deployment containers mount `deployment_data/operations/` at
+`/var/lib/robotics/operations` so commissioning records and sessions survive
+preview replacement, perception startup, updates and rollback.
+
+The following headless commands remain available for scripted/developer use.
 
 1. Run `v4l2-ctl --list-devices`, `ls -l /dev/v4l/by-id`, and
    `ls -l /dev/v4l/by-path`. Record a distinct persistent path for each

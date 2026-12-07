@@ -56,6 +56,10 @@ class PerceptionNode final : public rclcpp::Node {
     image_max_age_ = declare_parameter("image_max_age_s", .25);
     if (!std::isfinite(image_max_age_) || image_max_age_ <= 0 || image_max_age_ > 10)
       throw std::invalid_argument("invalid image freshness threshold");
+    diagnostic_frame_rate_ = declare_parameter("diagnostic_frame_rate", 5.0);
+    if (!std::isfinite(diagnostic_frame_rate_) || diagnostic_frame_rate_ <= 0 ||
+        diagnostic_frame_rate_ > 60)
+      throw std::invalid_argument("diagnostic_frame_rate must be in (0, 60] Hz");
     double hz = declare_parameter("frame_rate", 10.0);
     declare_parameter("disconnect_after_frames", -1);
     declare_parameter("low_texture_after_frames", -1);
@@ -70,6 +74,7 @@ class PerceptionNode final : public rclcpp::Node {
     if (synthetic_offset_.size() != 3)
       throw std::invalid_argument("synthetic origin requires three values");
     const auto calibration_path = declare_parameter("calibration_file", "");
+    calibration_path_ = calibration_path;
     const auto recorded = declare_parameter("recorded_manifest", "");
     const auto output = declare_parameter("results_directory", "");
     const auto initial_position =
@@ -319,6 +324,7 @@ class PerceptionNode final : public rclcpp::Node {
     }
     auto li = l->second.first, ri = r->second.first;
     const double time = l->second.second;
+    last_pair_delta_ = pair->timestamp_delta_seconds;
     left_buffer_.erase(left_buffer_.begin(), std::next(l));
     right_buffer_.erase(right_buffer_.begin(), std::next(r));
     last_received_ = now().seconds();
@@ -413,16 +419,24 @@ class PerceptionNode final : public rclcpp::Node {
     rclcpp::Time stamp(static_cast<int64_t>(time * 1e9));
     bool valid = state.usable(now().seconds()) &&
                  (!estimator_.fusion_enabled() || estimator_.fused(now().seconds()).healthy);
-    publish_image(d.rectified_left, "mono8", stamp, "left_camera_rectified_frame", rect_left_);
-    publish_image(d.rectified_right, "mono8", stamp, "right_camera_rectified_frame", rect_right_);
-    publish_image(d.disparity, "32FC1", stamp, "left_camera_rectified_frame", disparity_);
-    publish_image(d.depth, "32FC1", stamp, "left_camera_rectified_frame", depth_);
-    publish_info(stamp);
+    // Image diagnostics never determine perception/control cadence. Use monotonic time so
+    // ROS clock adjustments cannot trigger bursts, and copy only requested products.
+    if (begin >= next_diagnostic_frame_) {
+      next_diagnostic_frame_ =
+          begin + std::chrono::duration_cast<Clock::duration>(
+                      std::chrono::duration<double>(1 / diagnostic_frame_rate_));
+      publish_image(d.rectified_left, "mono8", stamp, "left_camera_rectified_frame", rect_left_);
+      publish_image(d.rectified_right, "mono8", stamp, "right_camera_rectified_frame", rect_right_);
+      publish_image(d.disparity, "32FC1", stamp, "left_camera_rectified_frame", disparity_);
+      publish_image(d.depth, "32FC1", stamp, "left_camera_rectified_frame", depth_);
+      publish_info(stamp);
+    }
     publish_state(state, stamp, valid);
     double cloud_ms{};
-    auto points = pipeline_->point_cloud(d, 4, &cloud_ms);
-    if (valid)
+    if (valid && cloud_->get_subscription_count() > 0) {
+      auto points = pipeline_->point_cloud(d, 4, &cloud_ms);
       publish_cloud(points, state.world_from_camera, stamp);
+    }
     double valid_fraction = cv::countNonZero(d.valid_mask) / double(d.valid_mask.total()), mae = 0,
            pose_error = 0;
     if (!gt_depth_.empty()) {
@@ -449,6 +463,21 @@ class PerceptionNode final : public rclcpp::Node {
       cv::imwrite(output_ + "/disparity.png", disp);
       saved_ = true;
     }
+    last_processed_stamp_ = time;
+    last_valid_fraction_ = valid_fraction;
+    last_processing_ms_ = ms(begin);
+    last_rectify_ms_ = d.rectify_ms;
+    last_disparity_ms_ = d.disparity_ms;
+    last_depth_ms_ = d.depth_ms;
+    last_cloud_ms_ = cloud_ms;
+    last_vo_ms_ = result.processing_ms;
+    ++processed_frames_;
+    const double rate_window = std::chrono::duration<double>(begin - rate_epoch_).count();
+    if (rate_window >= 1) {
+      processing_rate_ = (processed_frames_ - rate_frames_) / rate_window;
+      rate_frames_ = processed_frames_;
+      rate_epoch_ = begin;
+    }
     diagnostic(valid ? 0 : 1, valid                    ? "tracking"
                               : result.failure.empty() ? "localization invalid; reset required"
                                                        : result.failure);
@@ -456,6 +485,8 @@ class PerceptionNode final : public rclcpp::Node {
   template <class P>
   void publish_image(const cv::Mat& m, const std::string& encoding, const rclcpp::Time& s,
                      const std::string& frame, const P& p) {
+    if (p->get_subscription_count() == 0)
+      return;
     std_msgs::msg::Header h;
     h.stamp = s;
     h.frame_id = frame;
@@ -464,6 +495,8 @@ class PerceptionNode final : public rclcpp::Node {
   void publish_info(const rclcpp::Time& s) {
     const auto& c = pipeline_->calibration();
     for (int eye = 0; eye < 2; ++eye) {
+      if ((eye ? right_info_ : left_info_)->get_subscription_count() == 0)
+        continue;
       sensor_msgs::msg::CameraInfo m;
       m.header.stamp = s;
       m.header.frame_id = eye ? "right_camera_optical_frame" : "left_camera_optical_frame";
@@ -656,6 +689,8 @@ class PerceptionNode final : public rclcpp::Node {
     static_tf_->sendTransform(transforms);
   }
   void diagnostic(int level, const std::string& message) {
+    if (diagnostics_->get_subscription_count() == 0)
+      return;
     diagnostic_msgs::msg::DiagnosticArray a;
     a.header.stamp = now();
     diagnostic_msgs::msg::DiagnosticStatus s;
@@ -677,8 +712,62 @@ class PerceptionNode final : public rclcpp::Node {
     v.value = std::to_string(last_vo_reprojection_error_);
     s.values.push_back(v);
     v.key = "pose_covariance";
-    v.value = "unmeasured";
+    v.value = estimator_.fusion_enabled()
+                  ? "fused covariance: see flight/odometry"
+                  : "unmeasured; VO covariance invalid for physical control";
     s.values.push_back(v);
+    auto add = [&](const std::string& key, const std::string& value) {
+      diagnostic_msgs::msg::KeyValue item;
+      item.key = key;
+      item.value = value;
+      s.values.push_back(item);
+    };
+    const bool observed = processed_frames_ > 0;
+    auto measurement = [&](double value) {
+      return observed ? std::to_string(value) : std::string("unavailable");
+    };
+    add("processed_frames", std::to_string(processed_frames_));
+    add("processing_rate_hz", measurement(processing_rate_));
+    add("last_observation_stamp_s", measurement(last_processed_stamp_));
+    add("observation_age_s", measurement(now().seconds() - last_processed_stamp_));
+    add("host_receipt_pair_skew_s", measurement(last_pair_delta_));
+    add("processing_latency_ms", measurement(last_processing_ms_));
+    add("rectification_ms", measurement(last_rectify_ms_));
+    add("disparity_ms", measurement(last_disparity_ms_));
+    add("depth_ms", measurement(last_depth_ms_));
+    add("cloud_ms", measurement(last_cloud_ms_));
+    add("visual_odometry_ms", measurement(last_vo_ms_));
+    add("valid_depth_fraction", measurement(last_valid_fraction_));
+    add("pair_queue_overflows", std::to_string(sync_.stats().queue_overflow));
+    add("stale_pair_rejections", std::to_string(sync_.stats().stale));
+    add("non_monotonic_rejections", std::to_string(sync_.stats().non_monotonic));
+    add("timestamp_provenance",
+        mode_ == "external"    ? "host receipt; exposure synchronization unverified"
+        : mode_ == "synthetic" ? "synthetic timestamps; simulated evidence"
+                               : "recorded replay; physical source evidence unverified");
+    const auto& calibration = pipeline_->calibration();
+    add("calibration_file", mode_ == "synthetic" ? "synthetic" : calibration_path_);
+    add("calibration_revision", calibration.calibration_revision.empty()
+                                    ? "unavailable: legacy or synthetic calibration"
+                                    : calibration.calibration_revision);
+    add("calibration_status", mode_ == "synthetic" ? "synthetic; not physical evidence"
+                                                   : "loaded and geometry validated");
+    add("left_camera_id", calibration.left_camera_id);
+    add("right_camera_id", calibration.right_camera_id);
+    add("calibration_width", std::to_string(calibration.image_size.width));
+    add("calibration_height", std::to_string(calibration.image_size.height));
+    add("estimated_baseline_m", std::to_string(calibration.baseline()));
+    add("calibration_acquisition_fps", calibration.acquisition_fps > 0
+                                           ? std::to_string(calibration.acquisition_fps)
+                                           : "unverified: legacy or synthetic calibration");
+    add("calibration_pixel_format", calibration.pixel_format.empty()
+                                        ? "unverified: legacy or synthetic calibration"
+                                        : calibration.pixel_format);
+    add("sensing_limit", "forward stereo only; unseen maneuvering/braking volume remains unknown");
+    if (level != 0)
+      add("corrective_action",
+          "inspect stereo preview, pairing skew, coverage and calibration; "
+          "restore fresh observations before repeating localization checks");
     a.status.push_back(s);
     diagnostics_->publish(a);
   }
@@ -693,6 +782,12 @@ class PerceptionNode final : public rclcpp::Node {
   std::size_t frames_{};
   int last_vo_inliers_{};
   double last_vo_reprojection_error_{};
+  std::string calibration_path_;
+  std::size_t processed_frames_{}, rate_frames_{};
+  Clock::time_point next_diagnostic_frame_{}, rate_epoch_{Clock::now()};
+  double diagnostic_frame_rate_{}, processing_rate_{}, last_processed_stamp_{}, last_pair_delta_{};
+  double last_processing_ms_{}, last_rectify_ms_{}, last_disparity_ms_{}, last_depth_ms_{};
+  double last_cloud_ms_{}, last_vo_ms_{}, last_valid_fraction_{};
   bool saved_{};
   double start_{}, last_received_{}, last_recorded_stamp_{};
   double image_max_age_{};

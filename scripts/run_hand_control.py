@@ -14,26 +14,53 @@ sys.path.insert(0, str(ROOT / 'src/robotics_tools'))
 from robotics_tools.control.protocol import read_key, encode, decode
 
 
-def tracking_worker(frames, output, calibration, camera_index):
+def _tracking_worker(frames, output, calibration, camera_index, commands=None):
     from robotics_tools.hand_tracking.tracker import LatestFrameCamera, MediaPipeHandTracker
     from robotics_tools.hand_tracking.pointing import PointingEstimator
+    from robotics_tools.hand_tracking.calibration import PointingReferenceCapture
     tracker = MediaPipeHandTracker()
-    estimator = PointingEstimator(calibration, require_current_reference=True)
+    reference = PointingReferenceCapture()
+    estimator = None
+    reference_error = ''
+    reference_active = False
+    try:
+        estimator = PointingEstimator(calibration, require_current_reference=True)
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+        reference_error = str(error)
     camera = LatestFrameCamera(camera_index)
     previous = 0
     try:
         while True:
+            if commands is not None:
+                try:
+                    command = commands.get_nowait()
+                    if command['command'] == 'axis':
+                        reference.begin_axis(command['axis'])
+                        reference_active = True
+                    elif command['command'] == 'save_reference':
+                        reference.save(calibration, command['frame_id'], command['reference_error_deg'])
+                        estimator = PointingEstimator(calibration, require_current_reference=True)
+                        reference_error = ''
+                        reference_active = False
+                except queue.Empty:
+                    pass
+                except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+                    reference_error = str(error)
             frame, captured = camera.latest()
             if frame is None or captured <= previous:
                 time.sleep(.01)
                 continue
             previous = captured
             hand = tracker.process(frame, captured)
-            direction = estimator.update(hand)
+            reference.observe(hand, frame.shape)
+            direction = estimator.update(hand) if estimator is not None and not reference_active else None
             # Capture time, never completion time: a stalled inference cannot refresh intent.
-            sample = (captured, None if direction is None else direction.tolist(), estimator.frame,
-                      estimator.observation_std if direction is not None else estimator.angular_std, estimator.expires)
-            for channel, item in ((output, sample), (frames, tracker.draw(frame, hand, str(sample[1]), calibrated=True))):
+            sample = (captured, None if direction is None else direction.tolist(), estimator.frame if estimator else '',
+                      estimator.observation_std if direction is not None else estimator.angular_std if estimator else None,
+                      estimator.expires if estimator else 0,
+                      dict(reference=reference.status, reference_error=reference_error,
+                           tracking_detected=hand.detected, inference_latency_ms=hand.latency_ms))
+            for channel, item in ((output, sample), (frames, tracker.draw(frame, hand, str(sample[1]), calibrated=estimator is not None and time.time() < estimator.expires))):
                 try:
                     channel.put_nowait(item)
                 except queue.Full:
@@ -41,9 +68,25 @@ def tracking_worker(frames, output, calibration, camera_index):
                         channel.get_nowait()
                     except queue.Empty:
                         pass
+                    try:
+                        channel.put_nowait(item)
+                    except queue.Full:
+                        pass
     finally:
         tracker.close()
         camera.close()
+
+
+def tracking_worker(frames, output, calibration, camera_index, commands=None):
+    try:
+        _tracking_worker(frames, output, calibration, camera_index, commands)
+    except Exception as error:
+        sample = (time.monotonic(), None, '', None, 0,
+                  {'worker_error': str(error), 'guidance': 'Check webcam permissions/index and the installed MediaPipe dependency; restart the webcam worker'})
+        try:
+            output.put_nowait(sample)
+        except queue.Full:
+            pass
 
 
 class Connection:
@@ -63,12 +106,16 @@ class Connection:
         self.takeoff_prerequisites = None
         self.emergency_pending = threading.Event()
         self.recovery_latched = False
-        self.pending = queue.PriorityQueue()
+        self.pending = queue.PriorityQueue(16)
+        self.stopping = threading.Event()
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.thread.start()
 
     def request(self, command):
+        if hasattr(self, 'key') and len(self.key) < 32:
+            self.last_ack = 'Flight credential unavailable; load the owner-only shared key in Connection'
+            return
         if self.recovery_latched and command not in ('EMERGENCY', 'LAND', 'DISARM', 'QUIT'):
             return
         if command == 'TAKEOFF':
@@ -90,7 +137,18 @@ class Connection:
         if command in ('EMERGENCY', 'LAND', 'HOLD', 'QUIT'):
             self.enabled = False
             self.sample = None
-        self.pending.put((0 if command == 'EMERGENCY' else 1, time.monotonic_ns(), command))
+        if command in ('LAND', 'HOLD', 'QUIT'):
+            # Supersede queued ordinary requests before recovery, never replay
+            # stale arm/takeoff requests after a local recovery interaction.
+            while True:
+                try:
+                    self.pending.get_nowait()
+                except queue.Empty:
+                    break
+        try:
+            self.pending.put_nowait((1, time.monotonic_ns(), command))
+        except queue.Full:
+            self.last_ack = 'Local request queue full; wait for acknowledgement'
 
     def send(self, command, **extra):
         self.seq += 1
@@ -103,7 +161,7 @@ class Connection:
         pending_sequence = -1
         emergency_sequence = -1
         last_emergency = 0
-        while True:
+        while not self.stopping.is_set():
             try:
                 now = time.monotonic()
                 if self.started and (not self.session or now-self.last_reply > .6):
@@ -167,6 +225,13 @@ class Connection:
                 self.enabled = False
                 time.sleep(.02)
 
+    def close(self):
+        self.enabled = False
+        self.sample = None
+        self.stopping.set()
+        self.sock.close()
+        self.thread.join(timeout=.2)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -175,7 +240,23 @@ def main():
     parser.add_argument('--key-file', default=str(Path.home()/'.config/drone/operator.key'))
     parser.add_argument('--calibration', default=str(ROOT/'calibration_data/hand/pointing_reference.json'))
     parser.add_argument('--camera', type=int, default=0)
+    parser.add_argument('--ssh-host', default='', help='SSH user@Pi-host for non-actuating maintenance')
+    parser.add_argument('--legacy-window', action='store_true', help='retain the developer OpenCV flight-only window')
     args = parser.parse_args()
+    if not args.legacy_window:
+        from robotics_tools.operator_app import OperatorApplication
+        try:
+            if Path(args.key_file).stat().st_mode & 0o077:
+                raise ValueError('Owner-only operator credential required')
+            key = read_key(args.key_file)
+        except (OSError, ValueError):
+            key = b''  # Maintenance remains accessible; no flight packet can be sent.
+        connection = Connection(args.host, args.port, key)
+        try:
+            OperatorApplication(args, connection, mp.get_context('spawn'), tracking_worker).run()
+        finally:
+            connection.close()
+        return
     from robotics_tools.hand_tracking.pointing import PointingEstimator
     PointingEstimator(args.calibration, require_current_reference=True)  # Fail before worker startup.
     import cv2

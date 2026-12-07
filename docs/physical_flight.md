@@ -1,6 +1,6 @@
 # Cleanflight physical-flight application
 
-The primary backend is the original SP Racing F3 Acro with Cleanflight MSP. The Pi owns stereo localization, mapping, planning, trajectory tracking and the position/velocity/altitude outer loop. Cleanflight retains attitude estimation, ANGLE stabilization, rate PID, mixing and ESC outputs. The recovered `archive/duckiedrone_pidrone_pkg` and [original PIDrone](https://github.com/h2r/pidrone_pkg) use this same Pi/F3 division. Their legacy yaw-stick arming and battery shutdown routines are not used. Optional PX4 code remains isolated in `px4_flight.launch.py`.
+The primary backend targets the original SP Racing F3 Acro architecture with Cleanflight MSP; confirm the actual installed board and firmware through inventory before configuring it. The Pi owns stereo localization, mapping, planning, trajectory tracking and the position/velocity/altitude outer loop. Cleanflight retains attitude estimation, ANGLE stabilization, rate PID, mixing and ESC outputs. The recovered `archive/duckiedrone_pidrone_pkg` and [original PIDrone](https://github.com/h2r/pidrone_pkg) use this same Pi/F3 division. Their legacy yaw-stick arming and battery shutdown routines are not used. Optional PX4 code remains isolated in `px4_flight.launch.py`. Use the [operator guide](OPERATOR_GUIDE.md) for the integrated application workflow.
 
 **No physical calibration, propeller-free verification, commissioning, or flight is established by software tests.** Output defaults to disabled. Startup never arms. Missing measured data must keep output inhibited; a simulated profile is rejected for physical output.
 
@@ -14,7 +14,7 @@ The independent recovery evidence must establish the **actual** serial-loss and 
 
 ## Measured configuration
 
-Use `deployment_data/config/physical_flight.yaml`, distinct from read-only bench `hardware.yaml`. Preserve original persistent USB names, including colons, everywhere. The Docker wrapper resolves nodes only when constructing `--device`; it preserves the original identities with narrow bind mounts. All paths must resolve to accessible character devices with distinct `stat().st_rdev` identities. The stereo YAML must match left/right names and image dimensions, retain existing RMS <= 1 pixel / >= 8 usable pair requirements, and agree with the measured 0.055 m baseline within a measured tolerance.
+Use `deployment_data/config/physical_flight.yaml`, distinct from read-only bench `hardware.yaml`. Preserve original persistent USB names, including colons, everywhere. The Docker wrapper resolves nodes only when constructing `--device`; it preserves the original identities with narrow bind mounts. All paths must resolve to accessible character devices with distinct `stat().st_rdev` identities. The stereo YAML must match left/right names and image dimensions, retain existing RMS <= 1 pixel / >= 8 usable pair requirements, and agree with a freshly measured baseline within a measured tolerance. The approximately 0.0565 m lens-centre separation is historical evidence, not calibrated extrinsics or a current measurement.
 
 The native commissioning JSON schema is enforced in `cleanflight_profile.cpp` and `CleanflightConfig::validate`. `capture_cleanflight_profile.py` creates a **read-only inventory draft**, never a readiness record. Populate its fields with actual measurements:
 

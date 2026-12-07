@@ -18,6 +18,16 @@ def _params(config, node):
     return value
 
 
+def configuration_schema(config):
+    """Legacy YAML is version zero; future formats fail before device access."""
+    if not isinstance(config, dict):
+        raise ValueError("invalid hardware configuration mapping")
+    version = _params(config, "deployment").get("configuration_schema_version", 0)
+    if type(version) is not int or version not in (0, 1):
+        raise ValueError("unsupported configuration schema; restore a compatible configuration/software revision")
+    return version
+
+
 def validate_device(device, directory):
     """Validate a persistent name; stat follows symlinks and container bind mounts."""
     if (not isinstance(device, str) or
@@ -34,16 +44,70 @@ def validate_device(device, directory):
     return info.st_rdev
 
 
-def validate(context, *, cameras=False, telemetry=False, integrated=False):
+def validate_camera_preview(config):
+    """Validate acquisition only; preview does not require a calibration result.
+
+    This deliberately cannot authorize the perception or controller launch.
+    """
+    if not isinstance(config, dict):
+        raise ValueError("invalid hardware configuration mapping")
+    configuration_schema(config)
+    camera = _params(config, "uvc_stereo")
+    identities = [validate_device(camera.get(side + "_device", ""), "/dev/v4l")
+                  for side in ("left", "right")]
+    if identities[0] == identities[1]:
+        raise ValueError("left and right paths refer to the same camera")
+    for key in ("width", "height"):
+        value = camera.get(key)
+        if type(value) is not int or not 16 <= value <= 4096:
+            raise ValueError(f"{key} must be an integer in [16, 4096]")
+    fps = camera.get("fps")
+    if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not math.isfinite(fps) or not 0 < fps <= 240:
+        raise ValueError("fps must be finite in (0, 240]")
+    pixel_format = camera.get("pixel_format", "")
+    if not isinstance(pixel_format, str) or len(pixel_format) not in (0, 4):
+        raise ValueError("pixel_format must be empty or a four-character FOURCC")
+    if camera.get("use_sim_time", False) or camera.get("timestamp_policy") != "host_monotonic_receipt_ros_mapped":
+        raise ValueError("preview requires host_monotonic_receipt_ros_mapped timestamps and host ROS clock")
+    return []
+
+
+def validate_stereo_baseline(camera, perception):
+    """Require matching measured geometry, with a bounded nonzero uncertainty."""
+    baseline = camera.get("expected_baseline_m")
+    tolerance = camera.get("baseline_tolerance_m")
+    if (not all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                for value in (baseline, tolerance)) or
+            baseline <= 0 or not 0 < tolerance < baseline * .5 or
+            perception.get("expected_baseline_m") != baseline or
+            perception.get("baseline_tolerance_m") != tolerance):
+        raise ValueError("camera and perception require the same measured baseline and positive measurement uncertainty")
+
+
+def validate(context, *, cameras=False, telemetry=False, integrated=False, calibration_preview=False):
     from launch.substitutions import LaunchConfiguration
 
     path = Path(LaunchConfiguration("config").perform(context))
+    return validate_file(path, cameras=cameras, telemetry=telemetry,
+                         integrated=integrated, calibration_preview=calibration_preview)
+
+
+def validate_file(path, *, cameras=False, telemetry=False, integrated=False, calibration_preview=False):
+    """Reuse launch preconditions without constructing or starting a ROS launch."""
+    path = Path(path)
     with path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
     if not isinstance(config, dict):
         raise ValueError(f"invalid hardware config: {path}")
+    configuration_schema(config)
+    if calibration_preview:
+        if telemetry or integrated:
+            raise ValueError("calibration preview cannot start telemetry or integrated control")
+        return validate_camera_preview(config)
     if cameras:
         camera = _params(config, "uvc_stereo")
+        if camera.get("calibration_mode", False):
+            raise ValueError("calibration_mode is restricted to isolated camera preview")
         perception = _params(config, "stereo_perception")
         left, right = (camera.get(f"{side}_device", "") for side in ("left", "right"))
         left_identity = validate_device(left, "/dev/v4l")

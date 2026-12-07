@@ -34,6 +34,11 @@ install(DIRECTORY include/ DESTINATION include)
 ament_export_targets(perceptionTargets HAS_LIBRARY_TARGET)
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_perception_diagnostics_ros test/test_perception_diagnostics_ros.py
+    ENV "PERCEPTION_EXECUTABLE=$<TARGET_FILE:perception_node>" TIMEOUT 30)
+  ament_add_pytest_test(test_operator_bridge_ros test/test_operator_bridge_ros.py
+    ENV "PERCEPTION_EXECUTABLE=$<TARGET_FILE:perception_node>" TIMEOUT 90)
   ament_add_gtest(test_state_fusion test/test_state_fusion.cpp)
   target_link_libraries(test_state_fusion stereo_synchronizer)
   ament_add_gtest(test_camera_devices test/test_camera_devices.cpp)

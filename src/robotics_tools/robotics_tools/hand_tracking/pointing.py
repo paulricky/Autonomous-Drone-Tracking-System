@@ -4,6 +4,25 @@ import time
 import numpy as np
 
 
+def index_finger_axis(state, scale):
+    """Return the oriented straight-index axis and segment directions, or None."""
+    if not state.detected or state.landmarks.shape != (21, 3):
+        return None
+    points = state.landmarks[[5, 6, 7, 8]] * scale
+    segments = np.diff(points, axis=0)
+    lengths = np.linalg.norm(segments, axis=1)
+    if not np.isfinite(points).all() or np.min(lengths) < 1e-5:
+        return None
+    axes = segments / lengths[:, None]
+    if np.min(axes @ axes[0]) < .75:
+        return None
+    _, _, vh = np.linalg.svd(points - points.mean(axis=0))
+    axis = vh[0]
+    if axis @ (points[-1] - points[0]) < 0:
+        axis = -axis
+    return axis, axes
+
+
 class PointingEstimator:
     def __init__(self, calibration, *, require_current_reference=False):
         with open(calibration, encoding='utf8') as f:
@@ -30,23 +49,11 @@ class PointingEstimator:
         if self.require_current_reference and time.time() >= self.expires:
             self.filtered = None
             return None
-        if not state.detected or state.landmarks.shape != (21, 3):
+        observation = index_finger_axis(state, self.scale)
+        if observation is None:
             self.filtered = None
             return None
-        points = state.landmarks[[5, 6, 7, 8]] * self.scale
-        segments = np.diff(points, axis=0)
-        lengths = np.linalg.norm(segments, axis=1)
-        if not np.isfinite(points).all() or np.min(lengths) < 1e-5:
-            self.filtered = None
-            return None
-        axes = segments / lengths[:, None]
-        if np.min(axes @ axes[0]) < .75:
-            self.filtered = None
-            return None  # bent/foreshortened index finger
-        _, _, vh = np.linalg.svd(points - points.mean(axis=0))
-        axis = vh[0]
-        if axis @ (points[-1]-points[0]) < 0:
-            axis = -axis
+        axis, axes = observation
         direction = self.rotation @ axis
         self.filtered = direction if self.filtered is None else .35*direction+.65*self.filtered
         n = np.linalg.norm(self.filtered)

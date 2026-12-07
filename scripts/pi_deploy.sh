@@ -6,6 +6,8 @@ image="${ROBOTICS_IMAGE:-robotics-jazzy:local}"
 container="${ROBOTICS_CONTAINER:-robotics-stack}"
 data="${ROBOTICS_DATA_DIR:-$PWD/deployment_data}"
 bench_container="${ROBOTICS_BENCH_CONTAINER:-robotics-bench}"
+preview_container="${ROBOTICS_PREVIEW_CONTAINER:-robotics-preview}"
+rollback_container="$container-rollback"
 fail() { echo "deployment: $*" >&2; exit 2; }
 require_linux() { [[ "$(uname -s)" == Linux ]] || fail "physical device commands require the Linux Pi host"; }
 require_identity() {
@@ -35,7 +37,7 @@ map_device() {
     --mount "type=bind,src=$resolved,dst=$device")
 }
 prepare_data() {
-  mkdir -p "$data/calibration" "$data/logs" "$data/config"
+  mkdir -p "$data/calibration" "$data/logs" "$data/config" "$data/operations"
   data="$(cd "$data" && pwd)"
   if [[ ! -e "$data/config/hardware.yaml" ]]; then
     cp src/robotics_bringup/config/hardware.yaml "$data/config/hardware.yaml"
@@ -43,6 +45,33 @@ prepare_data() {
   if [[ ! -e "$data/config/physical_flight.yaml" ]]; then
     cp src/robotics_bringup/config/physical_flight.yaml "$data/config/physical_flight.yaml"
   fi
+}
+source_fingerprint() {
+  # Include new production files and deletions, not only committed content.
+  git ls-files --cached --others --exclude-standard -z -- Dockerfile .dockerignore src scripts |
+    while IFS= read -r -d '' path; do
+      printf '%s\0' "$path"
+      if [[ -f "$path" ]]; then git hash-object -- "$path"; else printf 'deleted\n'; fi
+    done | git hash-object --stdin
+}
+deployment_status() {
+  prepare_data
+  echo "source_revision=$(git rev-parse HEAD)"
+  echo "source_fingerprint=$(source_fingerprint)"
+  docker image inspect --format 'image_id={{.Id}} architecture={{.Architecture}} source_revision={{index .Config.Labels "org.opencontainers.image.revision"}} source_fingerprint={{index .Config.Labels "robotics.source.fingerprint"}}' "$image"
+  if docker container inspect "$container" >/dev/null 2>&1; then
+    docker container inspect --format 'container={{.Name}} running={{.State.Running}} image_id={{.Image}} source_revision={{index .Config.Labels "org.opencontainers.image.revision"}}' "$container"
+    [[ "$(docker container inspect --format '{{.Image}}' "$container")" == "$(docker image inspect --format '{{.Id}}' "$image")" ]] ||
+      fail "running/stopped diagnostics container differs from selected image; update or rollback is required"
+  else
+    echo 'container=unavailable'
+  fi
+  local built_fingerprint
+  built_fingerprint="$(docker image inspect --format '{{index .Config.Labels "robotics.source.fingerprint"}}' "$image")"
+  [[ "$built_fingerprint" == "$(source_fingerprint)" ]] ||
+    fail "selected image does not match current production source; rebuild before replacing a deployment"
+  echo "persistent_data=$data"
+  echo 'actuator_output=not_authorized_by_deployment'
 }
 record_build() {
   prepare_data
@@ -64,8 +93,102 @@ build_image() {
     *) echo "native build requires matching host and Docker daemon architectures" >&2; return 2 ;;
   esac
   prepare_data
-  docker build --platform "$platform" --pull -t "$image" -f Dockerfile . 2>&1 | tee "$data/logs/build_$(date -u +%Y%m%dT%H%M%SZ).log"
+  docker build --platform "$platform" --pull --build-arg "SOURCE_REVISION=$(git rev-parse HEAD)" \
+    --build-arg "SOURCE_FINGERPRINT=$(source_fingerprint)" -t "$image" -f Dockerfile . 2>&1 | tee "$data/logs/build_$(date -u +%Y%m%dT%H%M%SZ).log"
   record_build
+}
+require_inert_lifecycle() {
+  local name
+  for name in "$container-flight" "$bench_container" "$preview_container"; do
+    if [[ "$(docker container inspect --format '{{.State.Running}}' "$name" 2>/dev/null || true)" == true ]]; then
+      fail "stop the operator-controlled hardware application $name before update or restoration; deployment never stops or restarts it"
+    fi
+  done
+}
+require_hardware_available() {
+  local name
+  for name in "$container-flight" "$bench_container" "$preview_container"; do
+    if [[ "$(docker container inspect --format '{{.State.Running}}' "$name" 2>/dev/null || true)" == true ]]; then
+      fail "hardware ownership conflict: $name is running; stop it through its operator workflow before acquisition"
+    fi
+  done
+}
+start_diagnostics() {
+  prepare_data
+  if docker container inspect "$container" >/dev/null 2>&1; then
+    [[ "$(docker container inspect --format '{{.Image}}' "$container")" == "$(docker image inspect --format '{{.Id}}' "$image")" ]] ||
+      fail "existing diagnostics container uses an older image; use update to replace it while preserving deployment_data"
+    docker start "$container" || return $?
+    [[ "$(docker container inspect --format '{{.State.Running}}' "$container")" == true ]] || {
+      echo 'deployment: diagnostics exited during startup; inspect deployment logs' >&2; return 2;
+    }
+    return
+  fi
+  # Diagnostics only. Hardware transport and autonomous output stay disabled.
+  docker run -d --init --stop-timeout 10 --name "$container" --network host --restart no --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}" \
+    --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
+    --mount "type=bind,src=$data/calibration,dst=/var/lib/robotics/calibration" \
+    --mount "type=bind,src=$data/logs,dst=/var/log/robotics" \
+    --mount "type=bind,src=$data/operations,dst=/var/lib/robotics/operations" \
+    --mount "type=bind,src=$data/config,dst=/var/lib/robotics/config,readonly" \
+    "$image" || return $?
+  [[ "$(docker container inspect --format '{{.State.Running}}' "$container")" == true ]] || {
+    echo 'deployment: diagnostics exited during startup; inspect deployment logs' >&2; return 2;
+  }
+}
+update_diagnostics() {
+  require_inert_lifecycle
+  prepare_data
+  if docker container inspect "$rollback_container" >/dev/null 2>&1; then
+    fail "previous deployment is retained; use rollback to restore it or accept-update to discard the retained diagnostics container before another update"
+  fi
+  if ! docker container inspect "$container" >/dev/null 2>&1; then build_image; start_diagnostics; return; fi
+  local snapshot="$data/releases/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  mkdir -p "$snapshot"
+  chmod 700 "$snapshot"
+  cp -R "$data/config" "$snapshot/config"
+  docker container inspect --format '{{.Image}}' "$container" > "$snapshot/image-id"
+  docker container inspect --format '{{.State.Running}}' "$container" > "$snapshot/was-running"
+  [[ ! -f "$data/build-info.txt" ]] || cp "$data/build-info.txt" "$snapshot/build-info.txt"
+  # Building does not alter the running deployment. Capture its evidence first.
+  build_image
+  printf '%s\n' "$snapshot" > "$data/rollback-snapshot.tmp"
+  mv "$data/rollback-snapshot.tmp" "$data/rollback-snapshot"
+  docker stop "$container"
+  docker rename "$container" "$rollback_container"
+  if ! start_diagnostics; then
+    echo 'deployment: replacement failed; restoring previous diagnostics container' >&2
+    if docker container inspect "$container" >/dev/null 2>&1; then docker rm -f "$container"; fi
+    docker rename "$rollback_container" "$container"
+    if [[ "$(cat "$snapshot/was-running")" == true ]]; then docker start "$container"; fi
+    return 2
+  fi
+  echo "Previous diagnostics and measured configuration retained. Inspect status/logs, then accept-update or rollback. Snapshot: $snapshot"
+}
+rollback_diagnostics() {
+  require_inert_lifecycle
+  prepare_data
+  docker container inspect "$rollback_container" >/dev/null 2>&1 || fail "no retained diagnostics container; no hardware application will be restored"
+  [[ -f "$data/rollback-snapshot" ]] || fail "rollback snapshot reference missing"
+  local snapshot
+  snapshot="$(cat "$data/rollback-snapshot")"
+  [[ "$snapshot" == "$data/releases/"* && -d "$snapshot/config" ]] || fail "rollback configuration snapshot unavailable"
+  # Keep the replaced configuration and failed container for diagnosis.
+  local displaced="$container-replaced-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  if docker container inspect "$container" >/dev/null 2>&1; then
+    docker stop "$container"
+    docker rename "$container" "$displaced"
+  fi
+  mv "$data/config" "$snapshot/config-before-restore"
+  if ! cp -R "$snapshot/config" "$data/config"; then
+    if [[ -e "$data/config" ]]; then mv "$data/config" "$snapshot/config-failed-restore"; fi
+    mv "$snapshot/config-before-restore" "$data/config"
+    fail "configuration restore failed; diagnostics remain stopped; recover the retained containers using docker inspect"
+  fi
+  docker rename "$rollback_container" "$container"
+  [[ ! -f "$snapshot/build-info.txt" ]] || cp "$snapshot/build-info.txt" "$data/build-info.txt"
+  if [[ "$(cat "$snapshot/was-running")" == true ]]; then docker start "$container"; fi
+  echo "Restored retained diagnostics and configuration; calibration/logs preserved. Selected image tag may differ: use status to inspect exact image IDs. Displaced container: $displaced"
 }
 run_hardware() {
   require_linux
@@ -83,13 +206,65 @@ run_hardware() {
     : "${FLIGHT_CONTROLLER_DEVICE:?set FLIGHT_CONTROLLER_DEVICE to a persistent /dev/serial/by-id entry}"
     map_device "$FLIGHT_CONTROLLER_DEVICE" /dev/serial
   fi
+  require_hardware_available
   docker run --rm -it --init --stop-timeout 10 --name "$bench_container" --network host --restart no --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}" \
+    --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
     "${devices[@]}" \
     --mount "type=bind,src=$data/calibration,dst=/var/lib/robotics/calibration,readonly" \
     --mount "type=bind,src=$data/logs,dst=/var/log/robotics" \
+    --mount "type=bind,src=$data/operations,dst=/var/lib/robotics/operations" \
     --mount "type=bind,src=$data/config,dst=/var/lib/robotics/config,readonly" \
     "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec ros2 launch robotics_bringup "$@"' \
     bench_launch "$launch" config:=/var/lib/robotics/config/hardware.yaml "$@"
+}
+run_preview() {
+  require_linux
+  : "${LEFT_CAMERA_DEVICE:?set LEFT_CAMERA_DEVICE to a persistent video path}"
+  : "${RIGHT_CAMERA_DEVICE:?set RIGHT_CAMERA_DEVICE to a persistent video path}"
+  local width="${1:?width required}" height="${2:?height required}" fps="${3:?fps required}" format="${4:-}"
+  [[ "$width" =~ ^[0-9]+$ && "$height" =~ ^[0-9]+$ && "$fps" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "preview width/height must be integers and FPS a positive number"
+  [[ ${#width} -le 4 && ${#height} -le 4 ]] || fail "preview dimensions out of range"
+  (( 10#$width >= 16 && 10#$width <= 4096 && 10#$height >= 16 && 10#$height <= 4096 )) || fail "preview dimensions must be between 16 and 4096"
+  awk -v fps="$fps" 'BEGIN { exit !(fps > 0 && fps <= 240) }' || fail "preview FPS must be greater than zero and at most 240"
+  [[ -z "$format" || ${#format} == 4 ]] || fail "pixel format must be blank or a four-character code"
+  local devices=() device_identities=()
+  map_device "$LEFT_CAMERA_DEVICE" /dev/v4l
+  map_device "$RIGHT_CAMERA_DEVICE" /dev/v4l
+  prepare_data
+  require_hardware_available
+  if docker container inspect "$preview_container" >/dev/null 2>&1; then
+    docker rm "$preview_container"
+  fi
+  # Acquisition only: no controller transport or flight components exist here.
+  docker run -d --init --stop-timeout 10 --name "$preview_container" --network host --restart no \
+    --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
+    --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}" "${devices[@]}" \
+    --mount "type=bind,src=$data/calibration,dst=/var/lib/robotics/calibration" \
+    --mount "type=bind,src=$data/config,dst=/var/lib/robotics/config" \
+    --mount "type=bind,src=$data/logs,dst=/var/log/robotics" \
+    --mount "type=bind,src=$data/operations,dst=/var/lib/robotics/operations" \
+    "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec ros2 launch robotics_bringup camera_preview.launch.py "$@"' \
+    preview config:=/var/lib/robotics/config/hardware.yaml "left_device:=$LEFT_CAMERA_DEVICE" "right_device:=$RIGHT_CAMERA_DEVICE" \
+    "width:=$width" "height:=$height" "fps:=$fps" "pixel_format:=$format"
+}
+run_perception() {
+  require_linux
+  : "${LEFT_CAMERA_DEVICE:?set LEFT_CAMERA_DEVICE to the calibrated persistent video path}"
+  : "${RIGHT_CAMERA_DEVICE:?set RIGHT_CAMERA_DEVICE to the calibrated persistent video path}"
+  local devices=() device_identities=()
+  map_device "$LEFT_CAMERA_DEVICE" /dev/v4l
+  map_device "$RIGHT_CAMERA_DEVICE" /dev/v4l
+  prepare_data
+  require_hardware_available
+  if docker container inspect "$preview_container" >/dev/null 2>&1; then docker rm "$preview_container"; fi
+  docker run -d --init --stop-timeout 10 --name "$preview_container" --network host --restart no \
+    --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
+    --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}" "${devices[@]}" \
+    --mount "type=bind,src=$data/calibration,dst=/var/lib/robotics/calibration,readonly" \
+    --mount "type=bind,src=$data/config,dst=/var/lib/robotics/config,readonly" \
+    --mount "type=bind,src=$data/logs,dst=/var/log/robotics" \
+    --mount "type=bind,src=$data/operations,dst=/var/lib/robotics/operations" \
+    "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec ros2 launch robotics_bringup uvc_stereo.launch.py config:=/var/lib/robotics/config/hardware.yaml'
 }
 run_capture() {
   require_linux
@@ -103,9 +278,12 @@ run_capture() {
   local name="${6:-capture_$(date -u +%Y%m%dT%H%M%SZ)}" format="${7:-}"
   [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || fail "capture name must contain only letters, digits, underscores or hyphens"
   prepare_data
-  docker run --rm -it --init --stop-timeout 10 --network host \
+  require_hardware_available
+  docker run --rm -it --init --stop-timeout 10 --name "$bench_container" --network host --restart no \
+    --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
     "${devices[@]}" \
     --mount "type=bind,src=$data/calibration,dst=/var/lib/robotics/calibration" \
+    --mount "type=bind,src=$data/operations,dst=/var/lib/robotics/operations" \
     "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec ros2 run stereo_perception capture_stereo "$@"' \
     capture_stereo "$LEFT_CAMERA_DEVICE" "$RIGHT_CAMERA_DEVICE" "$width" "$height" "$fps" "$tolerance" "$count" "/var/lib/robotics/calibration/$name" ${format:+"$format"}
 }
@@ -127,6 +305,7 @@ run_calibration() {
     }
   docker run --rm --network host \
     --mount "type=bind,src=$data/calibration,dst=/var/lib/robotics/calibration" \
+    --mount "type=bind,src=$data/operations,dst=/var/lib/robotics/operations" \
     "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec ros2 run stereo_perception calibrate_stereo "$@"' \
     calibrate_stereo "/var/lib/robotics/calibration/$name/left_*.png" "/var/lib/robotics/calibration/$name/right_*.png" \
     "$columns" "$rows" "$square" "/var/lib/robotics/calibration/$name/stereo.yaml" \
@@ -147,12 +326,14 @@ run_flight() {
   [[ "$bus" =~ ^/dev/i2c-[0-9]+$ && -c "$bus" && -r "$bus" && -w "$bus" ]] ||
     fail "accessible existing I2C character device required: $bus"
   devices+=(--device "$bus:$bus:rw")
+  require_hardware_available
   docker run --rm -it --init --stop-timeout 15 --name "$container-flight" --network host --restart no \
+    --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
     --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}" "${devices[@]}" \
     --mount "type=bind,src=$data/calibration,dst=/var/lib/robotics/calibration,readonly" \
     --mount "type=bind,src=$data/config,dst=/var/lib/robotics/config,readonly" \
     --mount "type=bind,src=$data/logs,dst=/var/log/robotics" \
-    --mount "type=bind,src=$script_dir/run_drone.py,dst=/opt/robotics/run_drone.py,readonly" \
+    --mount "type=bind,src=$data/operations,dst=/var/lib/robotics/operations" \
     "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec python3 /opt/robotics/run_drone.py --config /var/lib/robotics/config/physical_flight.yaml'
 }
 case "${1:-}" in
@@ -163,19 +344,7 @@ case "${1:-}" in
     build_image
     ;;
   start)
-    prepare_data
-    if docker container inspect "$container" >/dev/null 2>&1; then
-      [[ "$(docker container inspect --format '{{.Image}}' "$container")" == "$(docker image inspect --format '{{.Id}}' "$image")" ]] ||
-        fail "existing diagnostics container uses an older image; use update to replace it while preserving deployment_data"
-      docker start "$container"
-      exit 0
-    fi
-    # Diagnostics only. Hardware transport and autonomous output stay disabled.
-    docker run -d --init --stop-timeout 10 --name "$container" --network host --restart no --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}" \
-      --mount "type=bind,src=$data/calibration,dst=/var/lib/robotics/calibration" \
-      --mount "type=bind,src=$data/logs,dst=/var/log/robotics" \
-      --mount "type=bind,src=$data/config,dst=/var/lib/robotics/config,readonly" \
-      "$image"
+    start_diagnostics
     ;;
   stop)
     docker stop "$container"
@@ -188,6 +357,19 @@ case "${1:-}" in
     ;;
   camera)
     run_hardware uvc_stereo.launch.py
+    ;;
+  preview)
+    shift
+    run_preview "$@"
+    ;;
+  preview-stop)
+    if docker container inspect "$preview_container" >/dev/null 2>&1; then
+      docker stop "$preview_container"
+      docker rm "$preview_container"
+    fi
+    ;;
+  perception)
+    run_perception
     ;;
   capture)
     shift
@@ -219,15 +401,21 @@ case "${1:-}" in
     "$script_dir/pi_diagnostics.sh" "$data/diagnostics/$(date -u +%Y%m%dT%H%M%SZ)"
     ;;
   update)
-    build_image
-    if docker container inspect "$container" >/dev/null 2>&1; then
-      docker stop "$container" || true
-      docker rm "$container"
-    fi
-    "$script_dir/pi_deploy.sh" start
+    update_diagnostics
+    ;;
+  status)
+    deployment_status
+    ;;
+  rollback)
+    rollback_diagnostics
+    ;;
+  accept-update)
+    require_inert_lifecycle
+    # Only the specifically retained, stopped diagnostics container is removed.
+    docker rm "$rollback_container"
     ;;
   *)
-    echo "usage: $0 {flight|build|start|stop|logs|shell|bench-shell|preflight|capture WIDTH HEIGHT FPS DELTA_MS COUNT [NAME] [FOURCC]|calibrate NAME COLUMNS ROWS SQUARE_M|camera|telemetry|sensors|integration|diagnose|update}" >&2
+    echo "usage: $0 {flight|build|start|stop|logs|shell|bench-shell|preflight|capture WIDTH HEIGHT FPS DELTA_MS COUNT [NAME] [FOURCC]|calibrate NAME COLUMNS ROWS SQUARE_M|camera|preview WIDTH HEIGHT FPS [FOURCC]|preview-stop|perception|telemetry|sensors|integration|diagnose|update|status|rollback|accept-update}" >&2
     exit 2
     ;;
 esac

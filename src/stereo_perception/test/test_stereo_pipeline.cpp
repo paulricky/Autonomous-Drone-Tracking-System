@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdio>
+#include <fstream>
 #include <opencv2/imgproc.hpp>
 
 #include "stereo_perception/state_estimator.hpp"
@@ -81,6 +82,20 @@ TEST(VisualOdometry, RotationAndDepthValidity) {
   EXPECT_FALSE(vo.update(image, depth, 1.1).valid);
   EXPECT_FALSE(vo.update(image, cv::Mat(3, 3, CV_32F), 1.2).valid);
 }
+TEST(StereoCalibration, RejectsReversedVerticalAndInvalidRectificationGeometry) {
+  auto c = SyntheticStereo().calibration();
+  c.q.at<double>(3, 2) *= -1;
+  EXPECT_FALSE(c.valid());
+  c = SyntheticStereo().calibration();
+  c.p_right.at<double>(0, 3) *= -1;
+  EXPECT_FALSE(c.valid());
+  c = SyntheticStereo().calibration();
+  c.p_right.at<double>(1, 3) = -24;
+  EXPECT_FALSE(c.valid());
+  c = SyntheticStereo().calibration();
+  c.r_right.at<double>(0, 0) = 2;
+  EXPECT_FALSE(c.valid());
+}
 TEST(StereoCalibration, RecoversSyntheticCheckerboardBaseline) {
   const cv::Size size(640, 480), pattern(7, 5);
   const double square = .04, baseline = .1;
@@ -149,10 +164,19 @@ TEST(StereoCalibration, RoundTripAndRejectsInvalid) {
   EXPECT_EQ(loaded.image_size, cv::Size(320, 240));
   c.left_camera_id = "/dev/v4l/by-path/platform-usb-0:1.0-video-index0";
   c.right_camera_id = "/dev/v4l/by-path/platform-usb-0:1.2-video-index0";
+  c.calibration_revision = "representative-dataset-42";
+  c.acquisition_fps = 100.0;
+  c.pixel_format = "MJPG";
   c.save(path);
   loaded = StereoCalibration::load(path);
   EXPECT_EQ(loaded.left_camera_id, c.left_camera_id);
   EXPECT_EQ(loaded.right_camera_id, c.right_camera_id);
+  EXPECT_EQ(loaded.calibration_revision, c.calibration_revision);
+  EXPECT_DOUBLE_EQ(loaded.acquisition_fps, 100.0);
+  EXPECT_EQ(loaded.pixel_format, "MJPG");
+  EXPECT_NO_THROW(loaded.require_acquisition(100.0, "MJPG"));
+  EXPECT_THROW(loaded.require_acquisition(20.0, "MJPG"), std::invalid_argument);
+  EXPECT_THROW(loaded.require_acquisition(100.0, "YUYV"), std::invalid_argument);
   c.right_camera_id = c.left_camera_id;
   EXPECT_FALSE(c.valid());
   c.right_camera_id = "/dev/v4l/by-path/right";
@@ -162,6 +186,30 @@ TEST(StereoCalibration, RoundTripAndRejectsInvalid) {
   c = synthetic.calibration();
   c.q.at<double>(3, 2) *= 2.;
   EXPECT_FALSE(c.valid());
+}
+TEST(StereoCalibration, LegacyAcquisitionMetadataRemainsCompatibleAndInvalidMetadataRejected) {
+  auto c = SyntheticStereo().calibration();
+  EXPECT_NO_THROW(c.require_acquisition(20.0, "MJPG"));
+  c.acquisition_fps = -1;
+  EXPECT_FALSE(c.valid());
+  c.acquisition_fps = 20;
+  c.pixel_format = "invalid";
+  EXPECT_FALSE(c.valid());
+}
+TEST(StereoCalibration, LoadsWorkflowMetadataAppendedAfterNativeSolver) {
+  auto c = SyntheticStereo().calibration();
+  const char* path = "/tmp/robotics_workflow_calibration_metadata.yaml";
+  c.save(path);
+  {
+    std::ofstream append(path, std::ios::app);
+    append << "calibration_revision: measured-dataset-revision\n"
+              "acquisition_fps: 100.0\npixel_format: MJPG\n";
+  }
+  const auto loaded = StereoCalibration::load(path);
+  EXPECT_EQ(loaded.calibration_revision, "measured-dataset-revision");
+  EXPECT_EQ(loaded.pixel_format, "MJPG");
+  EXPECT_DOUBLE_EQ(loaded.acquisition_fps, 100.0);
+  std::remove(path);
 }
 TEST(StereoPipeline, SyntheticDepthAndCloud) {
   SyntheticStereo synthetic;

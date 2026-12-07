@@ -4,14 +4,16 @@
 
 The commissioned hardware application is `python3 scripts/run_drone.py`; the external Mac interface is `python3 scripts/run_hand_control.py --host <PI_IP>`. Keyboard controls include S, A, T, Space, L, E, D and Q. Startup never arms or takes off.
 
-The implemented physical controller path targets **PX4 through MAVROS**. The existing MSP board remains blocked because its autonomous control and landing capabilities are unverified. Configuration templates intentionally prevent flight until measured calibration, controller identity, vehicle limits and commissioning evidence are supplied. See [physical operation and commissioning](docs/physical_flight.md) for installation, exact workflow, limitations and required hardware checks.
+Use the [operator guide](docs/OPERATOR_GUIDE.md) for the unified Mac application, interactive stereo calibration, diagnostics, commissioning records, readiness, dashboard, session export and deployment recovery.
+
+The primary physical controller implementation targets **Cleanflight MSP on the original controller architecture**; actual board/firmware identity and physical compatibility require verification. PX4/MAVROS remains an optional isolated integration. Configuration templates intentionally prevent flight until measured calibration, controller identity, vehicle limits and commissioning evidence are supplied. See [physical operation and commissioning](docs/physical_flight.md) for the exact supported firmware contract, limitations and required hardware checks.
 
 
 This repository is one ROS 2 Jazzy workspace for autonomous Duckiedrone
 navigation. Performance- and timing-sensitive code runs in native C++17
 libraries; Python remains responsible for mission coordination, experiments,
 analysis, and the existing deterministic regression simulations. Physical
-hardware output, arming, takeoff, and motor commands are disabled and absent by
+hardware output, arming, takeoff, and motor commands are disabled by
 default. [Pi deployment procedures](docs/PI_DEPLOYMENT.md) cover the
 Pi 5 image, physical stereo calibration, read-only telemetry, and diagnostics.
 
@@ -209,7 +211,7 @@ python -m pip install -r requirements.txt
 ```
 
 In PyCharm, select that interpreter and use the repository root as the working
-directory. Raspberry Pi and PX4 dependencies will remain separate.
+directory. Raspberry Pi dependencies and optional PX4 integrations remain separate.
 
 ## Quick Start
 

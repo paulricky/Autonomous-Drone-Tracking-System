@@ -61,9 +61,13 @@ struct StereoCalibration {
   double left_rms_error{}, right_rms_error{};
   std::string provenance;
   std::string left_camera_id, right_camera_id;
+  std::string calibration_revision;
+  double acquisition_fps{};
+  std::string pixel_format;
   bool valid(std::string* reason = nullptr) const;
   double baseline() const;
   void require_baseline(double measured_m, double tolerance_m) const;
+  void require_acquisition(double fps, const std::string& format) const;
   static StereoCalibration load(const std::string&);
   void save(const std::string&) const;
 };

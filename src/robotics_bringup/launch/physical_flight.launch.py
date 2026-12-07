@@ -10,7 +10,7 @@ from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from robotics_bringup.hardware_config import validate, validate_device
+from robotics_bringup.hardware_config import validate, validate_device, validate_stereo_baseline
 
 
 def start(context):
@@ -38,8 +38,7 @@ def start(context):
             navigation.get("auto_start") is not False or navigation.get("unknown_is_free") is not False or
             navigation.get("use_perception_map") is not True):
         raise ValueError("physical navigation requires measured state, conservative mapping and explicit goals")
-    if perception.get("expected_baseline_m") != .055 or camera.get("expected_baseline_m") != .055:
-        raise ValueError("physical OV9281 stereo must validate the measured 55 mm baseline")
+    validate_stereo_baseline(camera, perception)
     record = json.loads(Path(adapter["commissioning_file"]).read_text())
     if record.get("simulated") is not False:
         raise ValueError("simulated commissioning records cannot authorize physical hardware")
