@@ -42,6 +42,50 @@ std::optional<Analog> decode_analog(const Packet& p) {
     return std::nullopt;
   return Analog{p.payload[0], u16(p.payload, 1), u16(p.payload, 3), u16(p.payload, 5)};
 }
+std::optional<Attitude> decode_attitude(const Packet& p) {
+  if (p.error || p.command != kAttitude || p.payload.size() != 6)
+    return std::nullopt;
+  constexpr double radians = 3.14159265358979323846 / 180.;
+  return Attitude{{static_cast<std::int16_t>(u16(p.payload, 0)) * radians / 10.,
+                   static_cast<std::int16_t>(u16(p.payload, 2)) * radians / 10.,
+                   static_cast<std::int16_t>(u16(p.payload, 4)) * radians}};
+}
+std::optional<RawImu> decode_raw_imu(const Packet& p) {
+  if (p.error || p.command != kRawImu || p.payload.size() != 18)
+    return std::nullopt;
+  RawImu result;
+  for (std::size_t i = 0; i < 3; ++i) {
+    result.acceleration[i] = static_cast<std::int16_t>(u16(p.payload, 2 * i));
+    result.gyro[i] = static_cast<std::int16_t>(u16(p.payload, 6 + 2 * i));
+    result.magnetic[i] = static_cast<std::int16_t>(u16(p.payload, 12 + 2 * i));
+  }
+  return result;
+}
+std::optional<std::vector<std::uint16_t>> decode_rc(const Packet& p) {
+  if (p.error || p.command != kRc || p.payload.size() < 8 || p.payload.size() > 36 ||
+      p.payload.size() % 2)
+    return std::nullopt;
+  std::vector<std::uint16_t> result;
+  result.reserve(p.payload.size() / 2);
+  for (std::size_t i = 0; i < p.payload.size(); i += 2) {
+    const auto value = u16(p.payload, i);
+    if (value < 750 || value > 2250)
+      return std::nullopt;
+    result.push_back(value);
+  }
+  return result;
+}
+std::vector<std::uint8_t> encode_rc_channels(const std::array<std::uint16_t, 8>& channels) {
+  std::vector<std::uint8_t> payload;
+  payload.reserve(16);
+  for (const auto value : channels) {
+    if (value < 900 || value > 2100)
+      throw std::invalid_argument("RC channel outside verified bound");
+    payload.push_back(value & 255);
+    payload.push_back(value >> 8);
+  }
+  return encode(kSetRawRc, payload);
+}
 std::vector<std::uint8_t> encode(const std::uint8_t command,
                                  const std::vector<std::uint8_t>& payload) {
   if (payload.size() > 255)

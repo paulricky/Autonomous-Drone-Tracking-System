@@ -22,6 +22,9 @@ class DroneSupervisor final : public rclcpp::Node {
     auto config = declare_parameter("config_file", std::string{});
     if (config.empty())
       throw std::runtime_error("physical configuration path required");
+    const bool simulation = declare_parameter("simulation_mode", false);
+    shutdown_request_ = create_subscription<std_msgs::msg::Empty>(
+        "flight/shutdown_request", 1, [](std_msgs::msg::Empty::SharedPtr) { stop_requested = 1; });
     emergency_ = create_publisher<std_msgs::msg::Empty>("flight/emergency_request",
                                                         rclcpp::QoS(1).reliable());
     feedback_ = create_subscription<std_msgs::msg::String>(
@@ -45,7 +48,8 @@ class DroneSupervisor final : public rclcpp::Node {
       setsid();
       signal(SIGINT, SIG_DFL);
       signal(SIGTERM, SIG_DFL);
-      execlp("ros2", "ros2", "launch", "robotics_bringup", "physical_flight.launch.py", arg.c_str(),
+      execlp("ros2", "ros2", "launch", "robotics_bringup",
+             simulation ? "cleanflight_sim.launch.py" : "physical_flight.launch.py", arg.c_str(),
              nullptr);
       _exit(127);
     }
@@ -96,6 +100,7 @@ class DroneSupervisor final : public rclcpp::Node {
   std::chrono::steady_clock::time_point receipt_{};
   rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr emergency_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr feedback_;
+  rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr shutdown_request_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 int main(int argc, char** argv) {

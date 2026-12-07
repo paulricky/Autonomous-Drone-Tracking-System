@@ -10,6 +10,8 @@ struct EgoConfig {
       feasibility_weight{10.0};
   double gradient_tolerance{1e-5}, initial_step{0.05}, sample_dt{0.03};
   std::size_t max_iterations{120};
+  bool endpoint_velocity_constraints{false};
+  double timeout_s{0};
 };
 struct ObjectiveBreakdown {
   double smoothness{}, collision{}, guidance{}, feasibility{};
@@ -34,7 +36,8 @@ class EgoOptimizer {
                                const VoxelMap& map, double duration, const DynamicLimits& limits,
                                std::vector<Vec3>* gradient = nullptr) const;
   EgoResult optimize(const std::vector<Vec3>& guidance, const VoxelMap&, double duration,
-                     const DynamicLimits&) const;
+                     const DynamicLimits&, Vec3 initial_velocity = {},
+                     Vec3 terminal_velocity = {}) const;
 
  private:
   EgoConfig config_;

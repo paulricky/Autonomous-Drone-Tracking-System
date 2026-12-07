@@ -12,7 +12,9 @@
 #include <opencv2/imgcodecs.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/msg/range.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
 #include "flight_interfaces/msg/vehicle_state.hpp"
@@ -63,6 +65,10 @@ class PerceptionNode final : public rclcpp::Node {
     declare_parameter("standalone_motion", false);
     declare_parameter("static_obstacle", true);
     declare_parameter("noise_std", 0.0);
+    synthetic_offset_ =
+        declare_parameter("synthetic_world_origin_offset", std::vector<double>{0, 0, 0});
+    if (synthetic_offset_.size() != 3)
+      throw std::invalid_argument("synthetic origin requires three values");
     const auto calibration_path = declare_parameter("calibration_file", "");
     const auto recorded = declare_parameter("recorded_manifest", "");
     const auto output = declare_parameter("results_directory", "");
@@ -107,13 +113,17 @@ class PerceptionNode final : public rclcpp::Node {
     if (!std::isfinite(hz) || hz <= 0 || hz > 100)
       throw std::invalid_argument("invalid frame rate");
     ep::SyntheticConfig sc;
-    sc.baseline = .16;
+    sc.baseline = declare_parameter("synthetic_baseline_m", .16);
     sc.noise_std = get_parameter("noise_std").as_double();
     synthetic_ = std::make_unique<ep::SyntheticStereo>(sc);
     if (mode_ != "synthetic" && mode_ != "recorded" && mode_ != "external")
       throw std::invalid_argument("mode must be synthetic, recorded, or external");
     auto calibration = mode_ == "synthetic" ? synthetic_->calibration()
                                             : ep::StereoCalibration::load(calibration_path);
+    const double expected_baseline = declare_parameter("expected_baseline_m", 0.);
+    if (expected_baseline > 0)
+      calibration.require_baseline(expected_baseline,
+                                   declare_parameter("baseline_tolerance_m", 0.));
     if (mode_ == "external" && (calibration.provenance != "OpenCV chessboard stereo calibration" ||
                                 calibration.rms_error > 1.0 || calibration.left_rms_error > 1.0 ||
                                 calibration.right_rms_error > 1.0))
@@ -141,6 +151,23 @@ class PerceptionNode final : public rclcpp::Node {
     for (int i = 0; i < 3; ++i)
       initial_body(i, 3) = initial_position[i];
     estimator_.reset(initial_body * body_from_camera_);
+    if (declare_parameter("fusion_enabled", false)) {
+      ep::FusionConfig c;
+      c.body_from_camera = body_from_camera_;
+      c.visual_position_variance = declare_parameter("visual_position_variance", 0.);
+      c.visual_attitude_variance = declare_parameter("visual_attitude_variance", 0.);
+      c.bias_walk_variance = declare_parameter("bias_walk_variance", 0.);
+      c.gyro_bias_walk_variance = declare_parameter("gyro_bias_walk_variance", 0.);
+      c.max_position_variance = declare_parameter("max_position_variance", 0.);
+      c.max_visual_age = declare_parameter("fusion_max_visual_age", 0.);
+      c.max_imu_gap = declare_parameter("fusion_max_imu_gap", 0.);
+      c.stationary_acceleration_error = declare_parameter("stationary_acceleration_error", 0.);
+      c.stationary_rate = declare_parameter("stationary_rate", 0.);
+      c.timestamp_uncertainty = declare_parameter("sensor_timestamp_uncertainty_s", 0.);
+      c.range_variance = declare_parameter("range_variance", 0.);
+      c.range_ground_distance = declare_parameter("range_ground_distance", 0.);
+      estimator_.configure_fusion(c);
+    }
     render_position_ = {initial_position[0], initial_position[1], initial_position[2]};
     ep::StereoConfig cfg;
     cfg.num_disparities = 64;
@@ -174,6 +201,8 @@ class PerceptionNode final : public rclcpp::Node {
         create_publisher<sensor_msgs::msg::CameraInfo>("stereo/right/camera_info", sensor);
     cloud_ = create_publisher<sensor_msgs::msg::PointCloud2>("perception/occupied_points", sensor);
     odom_ = create_publisher<nav_msgs::msg::Odometry>("visual_odometry", 10);
+    fused_odom_ = create_publisher<nav_msgs::msg::Odometry>("flight/odometry",
+                                                            rclcpp::SensorDataQoS().keep_last(2));
     state_ =
         create_publisher<flight_interfaces::msg::VehicleState>("perception/state_estimate", sensor);
     diagnostics_ =
@@ -181,10 +210,60 @@ class PerceptionNode final : public rclcpp::Node {
     tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     static_tf_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
     publish_static(calibration);
+    if (estimator_.fusion_enabled()) {
+      imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
+          "flight/imu", sensor, [this](sensor_msgs::msg::Imu::SharedPtr m) {
+            if (m->header.frame_id != "base_link")
+              return;
+            const double stamp = rclcpp::Time(m->header.stamp).seconds();
+            if (stamp > now().seconds() || now().seconds() - stamp > .1)
+              return;
+            const auto& q = m->orientation;
+            const double n = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (!std::isfinite(n) || std::abs(n - 1) > 1e-5)
+              return;
+            ep::InertialSample input;
+            input.stamp = stamp;
+            input.specific_force = {m->linear_acceleration.x, m->linear_acceleration.y,
+                                    m->linear_acceleration.z};
+            input.angular_velocity = {m->angular_velocity.x, m->angular_velocity.y,
+                                      m->angular_velocity.z};
+            input.relative_world_from_body = {
+                1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y - q.z * q.w),
+                2 * (q.x * q.z + q.y * q.w),     2 * (q.x * q.y + q.z * q.w),
+                1 - 2 * (q.x * q.x + q.z * q.z), 2 * (q.y * q.z - q.x * q.w),
+                2 * (q.x * q.z - q.y * q.w),     2 * (q.y * q.z + q.x * q.w),
+                1 - 2 * (q.x * q.x + q.y * q.y)};
+            input.acceleration_variance = m->linear_acceleration_covariance[0];
+            input.attitude_variance = m->orientation_covariance[0];
+            input.angular_variance = m->angular_velocity_covariance[0];
+            estimator_.inertial(input);
+            publish_fused();
+          });
+      range_sub_ = create_subscription<sensor_msgs::msg::Range>(
+          "flight/range", sensor, [this](sensor_msgs::msg::Range::SharedPtr m) {
+            if (m->header.frame_id == "range_down")
+              estimator_.range(m->range, rclcpp::Time(m->header.stamp).seconds(),
+                               get_parameter("range_variance").as_double());
+          });
+    }
     if (mode_ == "synthetic")
       truth_ = create_subscription<flight_interfaces::msg::VehicleState>(
           "state/ground_truth", sensor, [this](flight_interfaces::msg::VehicleState::SharedPtr m) {
             render_position_ = {m->position.x, m->position.y, m->position.z};
+          });
+    if (mode_ == "synthetic")
+      synthetic_pose_ = create_subscription<nav_msgs::msg::Odometry>(
+          "simulation/body_pose", sensor, [this](nav_msgs::msg::Odometry::SharedPtr m) {
+            const auto& q = m->pose.pose.orientation;
+            const double n = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (!std::isfinite(n) || std::abs(n - 1) > 1e-5)
+              return;
+            render_rotation_ = {1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y - q.z * q.w),
+                                2 * (q.x * q.z + q.y * q.w),     2 * (q.x * q.y + q.z * q.w),
+                                1 - 2 * (q.x * q.x + q.z * q.z), 2 * (q.y * q.z - q.x * q.w),
+                                2 * (q.x * q.z - q.y * q.w),     2 * (q.y * q.z + q.x * q.w),
+                                1 - 2 * (q.x * q.x + q.y * q.y)};
           });
     if (mode_ == "external") {
       left_sub_ = create_subscription<sensor_msgs::msg::Image>(
@@ -301,7 +380,10 @@ class PerceptionNode final : public rclcpp::Node {
       int low = get_parameter("low_texture_after_frames").as_int();
       cv::Matx44d render_body = cv::Matx44d::eye();
       for (int i = 0; i < 3; ++i)
-        render_body(i, 3) = render_position_[i];
+        render_body(i, 3) = render_position_[i] + synthetic_offset_[i];
+      for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+          render_body(i, j) = render_rotation_(i, j);
       auto frame = synthetic_->render_pose(stamp.seconds(), render_body * body_from_raw_camera_,
                                            boxes, low >= 0 && frames_ >= std::size_t(low));
       left = frame.left;
@@ -329,7 +411,8 @@ class PerceptionNode final : public rclcpp::Node {
     auto state = estimator_.update(result, time);
     double estimator_ms = ms(estimation_begin);
     rclcpp::Time stamp(static_cast<int64_t>(time * 1e9));
-    bool valid = state.usable(now().seconds());
+    bool valid = state.usable(now().seconds()) &&
+                 (!estimator_.fusion_enabled() || estimator_.fused(now().seconds()).healthy);
     publish_image(d.rectified_left, "mono8", stamp, "left_camera_rectified_frame", rect_left_);
     publish_image(d.rectified_right, "mono8", stamp, "right_camera_rectified_frame", rect_right_);
     publish_image(d.disparity, "32FC1", stamp, "left_camera_rectified_frame", disparity_);
@@ -417,6 +500,8 @@ class PerceptionNode final : public rclcpp::Node {
     cloud_->publish(m);
   }
   void publish_state(const ep::EstimatedState& s, const rclcpp::Time& stamp, bool valid) {
+    if (estimator_.fusion_enabled())
+      return;  // The fused state is the only physical state authority.
     const cv::Matx44d world_from_body = s.world_from_camera * body_from_camera_.inv();
     const cv::Vec3d body_position(world_from_body(0, 3), world_from_body(1, 3),
                                   world_from_body(2, 3));
@@ -468,6 +553,67 @@ class PerceptionNode final : public rclcpp::Node {
     t.transform.translation.z = m.position.z;
     t.transform.rotation = o.pose.pose.orientation;
     tf_->sendTransform(t);
+  }
+  void publish_fused() {
+    const auto s = estimator_.fused(now().seconds());
+    if (!s.initialized)
+      return;
+    nav_msgs::msg::Odometry o;
+    o.header.stamp = rclcpp::Time(static_cast<std::int64_t>(s.stamp * 1e9));
+    o.header.frame_id = "map";
+    o.child_frame_id = "base_link";
+    o.pose.pose.position.x = s.world_from_body(0, 3);
+    o.pose.pose.position.y = s.world_from_body(1, 3);
+    o.pose.pose.position.z = s.world_from_body(2, 3);
+    cv::Matx33d rotation;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j)
+        rotation(i, j) = s.world_from_body(i, j);
+    o.pose.pose.orientation = quaternion(rotation);
+    const auto velocity = rotation.t() * s.velocity;
+    o.twist.twist.linear.x = velocity[0];
+    o.twist.twist.linear.y = velocity[1];
+    o.twist.twist.linear.z = velocity[2];
+    o.twist.twist.angular.x = s.angular_velocity[0];
+    o.twist.twist.angular.y = s.angular_velocity[1];
+    o.twist.twist.angular.z = s.angular_velocity[2];
+    cv::Matx33d world_velocity_covariance;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j)
+        world_velocity_covariance(i, j) = s.covariance(i + 3, j + 3);
+    const auto body_velocity_covariance = rotation.t() * world_velocity_covariance * rotation;
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j) {
+        o.pose.covariance[6 * i + j] = s.covariance(i, j);
+        o.twist.covariance[6 * i + j] = body_velocity_covariance(i, j);
+      }
+      o.pose.covariance[6 * (i + 3) + (i + 3)] = s.attitude_variance;
+      o.twist.covariance[6 * (i + 3) + (i + 3)] = s.angular_variance;
+    }
+    if (!s.healthy)
+      o.pose.covariance[0] = -1;
+    fused_odom_->publish(o);
+    odom_->publish(o);
+    flight_interfaces::msg::VehicleState state;
+    state.header = o.header;
+    state.position = o.pose.pose.position;
+    state.velocity.x = s.velocity[0];
+    state.velocity.y = s.velocity[1];
+    state.velocity.z = s.velocity[2];
+    state.valid = s.healthy;
+    state.ground_truth = false;
+    state_->publish(state);
+    if (s.healthy) {
+      geometry_msgs::msg::TransformStamped t;
+      t.header = o.header;
+      t.header.frame_id = "odom";
+      t.child_frame_id = "base_link";
+      t.transform.translation.x = state.position.x;
+      t.transform.translation.y = state.position.y;
+      t.transform.translation.z = state.position.z;
+      t.transform.rotation = o.pose.pose.orientation;
+      tf_->sendTransform(t);
+    }
   }
   void publish_static(const ep::StereoCalibration& calibration) {
     std::vector<geometry_msgs::msg::TransformStamped> transforms;
@@ -555,6 +701,8 @@ class PerceptionNode final : public rclcpp::Node {
   std::filesystem::path recorded_root_;
   std::string pending_left_path_, pending_right_path_;
   cv::Vec3d render_position_{0, 0, 1};
+  cv::Matx33d render_rotation_{cv::Matx33d::eye()};
+  std::vector<double> synthetic_offset_;
   cv::Matx44d body_from_camera_{cv::Matx44d::eye()}, body_from_raw_camera_{cv::Matx44d::eye()};
   cv::Vec3d previous_body_position_{}, body_velocity_{};
   double previous_body_stamp_{};
@@ -565,11 +713,14 @@ class PerceptionNode final : public rclcpp::Node {
       disparity_, depth_;
   rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr left_info_, right_info_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_;
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_;
+  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_, fused_odom_;
   rclcpp::Publisher<flight_interfaces::msg::VehicleState>::SharedPtr state_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_;
   rclcpp::Subscription<flight_interfaces::msg::VehicleState>::SharedPtr truth_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr synthetic_pose_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr left_sub_, right_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::Range>::SharedPtr range_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_;
   std::unique_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_;

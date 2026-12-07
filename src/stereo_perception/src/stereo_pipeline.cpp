@@ -113,6 +113,12 @@ std::optional<ImageFrame> UvcCamera::read() {
 double StereoCalibration::baseline() const {
   return translation.empty() ? 0 : cv::norm(translation);
 }
+void StereoCalibration::require_baseline(double measured, double tolerance) const {
+  if (!std::isfinite(measured) || measured <= 0 || !std::isfinite(tolerance) || tolerance <= 0 ||
+      tolerance >= measured * .5 || std::abs(baseline() - measured) > tolerance)
+    throw std::invalid_argument(
+        "stereo extrinsics disagree with measured physical baseline/uncertainty");
+}
 bool StereoCalibration::valid(std::string* reason) const {
   auto fail = [&](const char* s) {
     if (reason)

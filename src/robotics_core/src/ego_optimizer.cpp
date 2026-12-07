@@ -97,11 +97,17 @@ ObjectiveBreakdown EgoOptimizer::objective(const std::vector<Vec3>& p,
   if (grad) {
     (*grad).front() = {};
     (*grad).back() = {};
+    if (config_.endpoint_velocity_constraints && p.size() >= 7)
+      for (std::size_t i = 0; i < 3; ++i) {
+        (*grad)[i] = {};
+        (*grad)[p.size() - 1 - i] = {};
+      }
   }
   return c;
 }
 EgoResult EgoOptimizer::optimize(const std::vector<Vec3>& guide, const VoxelMap& map,
-                                 double duration, const DynamicLimits& limits) const {
+                                 double duration, const DynamicLimits& limits,
+                                 Vec3 initial_velocity, Vec3 terminal_velocity) const {
   const auto begun = std::chrono::steady_clock::now();
   EgoResult r;
   if (guide.size() < static_cast<std::size_t>(config_.degree + 1)) {
@@ -114,13 +120,28 @@ EgoResult EgoOptimizer::optimize(const std::vector<Vec3>& guide, const VoxelMap&
       return r;
     }
   auto points = guide;
+  if (config_.endpoint_velocity_constraints) {
+    points.insert(points.begin(), 2, guide.front());
+    points.insert(points.end(), 2, guide.back());
+    const double span = duration / static_cast<double>(points.size() - config_.degree);
+    points[1] = add(points[0], mul(initial_velocity, span / config_.degree));
+    points[2] = add(points[1], mul(initial_velocity, 2 * span / config_.degree));
+    const auto n = points.size();
+    points[n - 2] = sub(points[n - 1], mul(terminal_velocity, span / config_.degree));
+    points[n - 3] = sub(points[n - 2], mul(terminal_velocity, 2 * span / config_.degree));
+  }
+  const auto route = points;
   std::vector<Vec3> gradient;
-  r.initial = objective(points, guide, map, duration, limits, &gradient);
+  r.initial = objective(points, route, map, duration, limits, &gradient);
   ++r.objective_evaluations;
   double value = r.initial.total();
   for (std::size_t iter = 0; iter < config_.max_iterations; ++iter) {
+    if (config_.timeout_s > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - begun).count() >
+            config_.timeout_s)
+      break;
     r.iterations = iter + 1;
-    objective(points, guide, map, duration, limits, &gradient);
+    objective(points, route, map, duration, limits, &gradient);
     ++r.objective_evaluations;
     double gn = 0;
     for (std::size_t i = 1; i + 1 < gradient.size(); ++i)
@@ -134,7 +155,7 @@ EgoResult EgoOptimizer::optimize(const std::vector<Vec3>& guide, const VoxelMap&
       auto candidate = points;
       for (std::size_t i = 1; i + 1 < candidate.size(); ++i)
         candidate[i] = sub(candidate[i], mul(gradient[i], step));
-      auto cost = objective(candidate, guide, map, duration, limits, nullptr);
+      auto cost = objective(candidate, route, map, duration, limits, nullptr);
       ++r.objective_evaluations;
       if (cost.total() <= value - 1e-4 * step * gn * gn) {
         points = std::move(candidate);
@@ -147,7 +168,7 @@ EgoResult EgoOptimizer::optimize(const std::vector<Vec3>& guide, const VoxelMap&
     if (!accepted)
       break;
   }
-  r.final = objective(points, guide, map, duration, limits, nullptr);
+  r.final = objective(points, route, map, duration, limits, nullptr);
   ++r.objective_evaluations;
   r.trajectory = std::make_shared<BSpline>(points, duration, config_.degree);
   r.feasibility = r.trajectory->validate(map, limits, config_.sample_dt);

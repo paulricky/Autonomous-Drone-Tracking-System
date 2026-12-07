@@ -32,10 +32,12 @@ inline bool finite(const Vec3& a) {
 struct PlanningState {
   Vec3 position{}, velocity{};
   double stamp{};
+  double yaw{}, yaw_rate{};
 };
 struct MotionPrimitive {
   Vec3 acceleration{};
   double duration{};
+  double yaw_rate{};
 };
 struct TrajectorySample {
   double time{};

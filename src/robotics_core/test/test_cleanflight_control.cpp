@@ -1,0 +1,236 @@
+#include <gtest/gtest.h>
+
+#include <fstream>
+
+#include "robotics_core/cleanflight_control.hpp"
+#include "robotics_core/msp.hpp"
+
+using namespace robotics::flight;
+// Deterministic fictitious plant parameters. These are never commissioning data.
+static CleanflightConfig laboratory_config() {
+  CleanflightConfig c;
+  c.max_tilt = .4;
+  c.max_yaw_rate = .6;
+  c.yaw_gain = 1;
+  c.yaw_damping = .2;
+  c.roll_us_per_rad = c.pitch_us_per_rad = c.yaw_us_per_rad_s = 400;
+  c.roll_sign = c.pitch_sign = c.yaw_sign = 1;
+  c.state_max_age = c.feedback_max_age = c.command_max_age = .15;
+  c.max_position_variance = .1;
+  c.takeoff_height = .4;
+  c.vertical_speed = .2;
+  c.landing_speed = .1;
+  c.ground_height = .15;
+  c.ground_tolerance = .025;
+  c.ground_speed = .08;
+  c.ground_dwell = .5;
+  c.operation_timeout = 20;
+  c.max_acceleration = 2;
+  c.max_jerk = 10;
+  c.battery_min = 10;
+  c.battery_max = 13;
+  c.max_attitude_variance = .1;
+  c.ground_angular_speed = .08;
+  c.channel_map = {0, 1, 2, 3, 4, 5, 6, 7};
+  c.neutral = {1500, 1500, 1500, 1000, 1000, 2000, 1000, 1000};
+  c.arm_aux = 4;
+  c.angle_aux = 5;
+  c.arm_on = 2000;
+  c.arm_off = 1000;
+  c.angle_on = 2000;
+  c.idle_throttle = 1000;
+  c.throttle_us = {1000, 1400, 1800};
+  c.specific_thrust = {0, 9.80665, 19.6133};
+  c.hold_gains = {2, 2, 2, 1, .15};
+  return c;
+}
+struct CleanflightTest : testing::Test {
+  CleanflightConfig config = laboratory_config();
+  CleanflightControl controller{config};
+  FlightObservation state;
+  CleanflightFeedback feedback;
+  double t = 1;
+  void SetUp() override {
+    state.localized = state.attitude_valid = state.range_valid = true;
+    state.position_variance = state.attitude_variance = .01;
+    state.range = .15;
+    state.battery_voltage = 11.5;
+    feedback.connected = feedback.identity_verified = feedback.settings_verified = true;
+    feedback.pilot_enabled = feedback.independent_recovery_verified = true;
+  }
+  FlightControlOutput tick() {
+    t += .01;
+    state.stamp = state.range_stamp = feedback.stamp = t;
+    controller.clearance(true, true, true, t);
+    return controller.update(t, state, feedback);
+  }
+  void ground() {
+    for (int i = 0; i < 60; ++i)
+      tick();
+  }
+  void arm() {
+    ground();
+    controller.authorize(true, t);
+    ASSERT_TRUE(controller.request("ARM", t, state, feedback));
+    ASSERT_EQ(tick().phase, FlightPhase::Arming);
+    feedback.armed = feedback.angle_mode = true;
+    ASSERT_EQ(tick().phase, FlightPhase::Armed);
+  }
+};
+TEST(CleanflightConfig, MissingOrInventedResponseCannotPass) {
+  EXPECT_FALSE(CleanflightConfig{}.validate());
+  auto c = laboratory_config();
+  ASSERT_TRUE(c.validate());
+  c.channel_map[1] = 0;
+  EXPECT_FALSE(c.validate());
+  c = laboratory_config();
+  c.specific_thrust = {0, 1, 2};
+  EXPECT_FALSE(c.validate());
+  c = laboratory_config();
+  c.roll_sign = 0;
+  EXPECT_FALSE(c.validate());
+  c = laboratory_config();
+  c.ground_height = .05;
+  EXPECT_FALSE(c.validate());
+}
+TEST_F(CleanflightTest, StartupEnableAndTransmittedArmingRemainDistinct) {
+  ground();
+  EXPECT_FALSE(tick().channels);
+  EXPECT_FALSE(controller.request("ARM", t, state, feedback));
+  controller.authorize(true, t);
+  ASSERT_TRUE(controller.request("ARM", t, state, feedback));
+  auto result = tick();
+  ASSERT_TRUE(result.channels);
+  EXPECT_EQ(result.phase, FlightPhase::Arming);
+  EXPECT_EQ((*result.channels)[4], 2000);
+  for (int i = 0; i < 10; ++i)
+    EXPECT_EQ(tick().phase, FlightPhase::Arming);
+  // Receiving an MSP write ACK is deliberately not an input to this transition.
+  EXPECT_FALSE(controller.request("TAKEOFF", t, state, feedback));
+  feedback.armed = feedback.angle_mode = true;
+  EXPECT_EQ(tick().phase, FlightPhase::Armed);
+}
+TEST_F(CleanflightTest, TakeoffRequiresClearanceAndCannotRepeatOrDisarmAirborne) {
+  arm();
+  controller.clearance(false, true, true, t + .001);
+  EXPECT_FALSE(controller.request("TAKEOFF", t + .001, state, feedback));
+  tick();
+  ASSERT_TRUE(controller.request("TAKEOFF", t, state, feedback));
+  EXPECT_FALSE(controller.request("TAKEOFF", t, state, feedback));
+  state.position[2] = .2;
+  state.range = .35;
+  EXPECT_FALSE(controller.request("DISARM", t, state, feedback));
+  EXPECT_TRUE(tick().channels);
+  state.position[2] = .4;
+  state.range = .55;
+  EXPECT_EQ(tick().phase, FlightPhase::Hold);
+  ASSERT_TRUE(controller.motion({.2, 0, 0}, 0, t + .001, false));
+  EXPECT_EQ(tick().phase, FlightPhase::Navigating);
+}
+TEST_F(CleanflightTest, DisconnectStaleDataAndReconnectionNeverResumeArmedOutput) {
+  arm();
+  ASSERT_TRUE(controller.request("TAKEOFF", t, state, feedback));
+  state.position[2] = .3;
+  state.range = .45;
+  tick();
+  feedback.connected = false;
+  auto result = tick();
+  EXPECT_EQ(result.phase, FlightPhase::Fault);
+  EXPECT_FALSE(result.channels);
+  feedback.connected = true;
+  controller.authorize(true, t);
+  EXPECT_FALSE(tick().channels);
+  EXPECT_TRUE(controller.latched());
+  EXPECT_FALSE(controller.request("ARM", t, state, feedback));
+  EXPECT_FALSE(controller.request("HOLD", t, state, feedback));
+}
+TEST_F(CleanflightTest, LandingNeedsGroundDwellAndDisarmingNeedsControllerFeedback) {
+  arm();
+  ASSERT_TRUE(controller.request("TAKEOFF", t, state, feedback));
+  state.position[2] = .3;
+  state.range = .45;
+  tick();
+  ASSERT_TRUE(controller.request("LAND", t, state, feedback));
+  EXPECT_TRUE(controller.latched());
+  EXPECT_FALSE(controller.request("DISARM", t, state, feedback));
+  state.position[2] = 0;
+  state.range = .15;
+  ground();
+  EXPECT_EQ(tick().phase, FlightPhase::Landed);
+  ASSERT_TRUE(controller.request("DISARM", t, state, feedback));
+  EXPECT_EQ(tick().phase, FlightPhase::Disarming);
+  feedback.armed = false;
+  EXPECT_EQ(tick().phase, FlightPhase::Disarmed);
+  EXPECT_TRUE(tick().safe_to_shutdown);
+}
+TEST_F(CleanflightTest, NonfiniteUncertainStateAndMissedDeadlinesInhibit) {
+  arm();
+  ASSERT_TRUE(controller.request("TAKEOFF", t, state, feedback));
+  state.position_variance = 1;
+  EXPECT_FALSE(tick().channels);
+  EXPECT_EQ(controller.phase(), FlightPhase::Fault);
+}
+TEST(MspFlightPackets, AttitudeSignedUnitsImuAndEightChannelsAreValidated) {
+  auto a = robotics::msp::decode_attitude({108, {0x9c, 0xff, 0xc8, 0, 0x5a, 0}, false});
+  ASSERT_TRUE(a);
+  EXPECT_NEAR(a->radians[0], -10 * 3.141592653589793 / 180, 1e-12);
+  EXPECT_NEAR(a->radians[2], 3.141592653589793 / 2, 1e-12);
+  EXPECT_FALSE(robotics::msp::decode_attitude({108, {0}, false}));
+  EXPECT_FALSE(robotics::msp::decode_raw_imu({102, std::vector<std::uint8_t>(17), false}));
+  auto wire = robotics::msp::encode_rc_channels({1500, 1500, 1500, 1000, 1000, 2000, 1000, 1000});
+  EXPECT_EQ(wire.size(), 22u);
+  EXPECT_EQ(wire[3], 16);
+  EXPECT_EQ(wire[4], 200);
+}
+TEST_F(CleanflightTest, SpaceRetainsControlledHoldAndDoesNotBecomeLanding) {
+  arm();
+  ASSERT_TRUE(controller.request("TAKEOFF", t, state, feedback));
+  state.position[2] = .4;
+  state.range = .55;
+  tick();
+  ASSERT_TRUE(controller.request("HOLD", t, state, feedback));
+  controller.authorize(false, t);
+  auto held = tick();
+  EXPECT_EQ(held.phase, FlightPhase::Hold);
+  EXPECT_TRUE(held.channels);
+  EXPECT_FALSE(held.emergency);
+  EXPECT_FALSE(controller.motion({.1, 0, 0}, 0, t + .001, false));
+  controller.authorize(true, t);
+  EXPECT_TRUE(controller.motion({.1, 0, 0}, 0, t + .002, false));
+}
+TEST_F(CleanflightTest, RepeatedRecoveryCannotClearCriticalFault) {
+  arm();
+  ASSERT_TRUE(controller.request("TAKEOFF", t, state, feedback));
+  state.position[2] = .3;
+  state.range = .45;
+  tick();
+  feedback.connected = false;
+  tick();
+  feedback.connected = true;
+  controller.request("EMERGENCY", t, state, feedback);
+  auto result = tick();
+  EXPECT_EQ(result.phase, FlightPhase::Fault);
+  EXPECT_FALSE(result.channels);
+}
+TEST(CleanflightProfile, RejectsUnverifiedLayoutsOverflowAndUnsafeReceiverModes) {
+  std::ifstream file(CLEANFLIGHT_FIXTURE);
+  nlohmann::json record;
+  file >> record;
+  EXPECT_NO_THROW(CleanflightProfile::load(record));
+  for (auto invalid : {70000, -1}) {
+    auto broken = record;
+    broken["control"]["arm_on"] = invalid;
+    EXPECT_THROW(CleanflightProfile::load(broken), std::invalid_argument);
+  }
+  for (const auto* command : {"1", "75", "114", "160"}) {
+    auto broken = record;
+    broken["expected_packets"][command] = "00";
+    EXPECT_THROW(CleanflightProfile::load(broken), std::invalid_argument);
+  }
+  auto broken = record;
+  broken["expected_packets"]["36"] = "03410000";
+  EXPECT_THROW(CleanflightProfile::load(broken), std::invalid_argument);
+  broken = record;
+  broken["evidence"]["independent_recovery_test"] = "";
+  EXPECT_THROW(CleanflightProfile::load(broken), std::invalid_argument);
+}

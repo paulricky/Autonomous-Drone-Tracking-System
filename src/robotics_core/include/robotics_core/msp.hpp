@@ -29,6 +29,21 @@ constexpr std::uint8_t kRawImu = 102;
 constexpr std::uint8_t kRc = 105;
 constexpr std::uint8_t kAttitude = 108;
 constexpr std::uint8_t kAnalog = 110;
+constexpr std::uint8_t kBoxIds = 119;
+constexpr std::uint8_t kFeature = 36;
+constexpr std::uint8_t kRxMap = 64;
+constexpr std::uint8_t kUid = 160;
+struct Attitude {
+  // Cleanflight wire convention, radians: roll, pitch, clockwise relative heading.
+  std::array<double, 3> radians{};
+};
+struct RawImu {
+  std::array<std::int16_t, 3> acceleration{}, gyro{}, magnetic{};
+};
+std::optional<Attitude> decode_attitude(const Packet&);
+std::optional<RawImu> decode_raw_imu(const Packet&);
+std::optional<std::vector<std::uint16_t>> decode_rc(const Packet&);
+std::vector<std::uint8_t> encode_rc_channels(const std::array<std::uint16_t, 8>&);
 struct Ident {
   std::uint8_t firmware_version{}, vehicle_type{}, msp_version{};
   std::uint32_t capability{};

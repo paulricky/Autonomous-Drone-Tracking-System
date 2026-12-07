@@ -16,7 +16,8 @@ class PiDeploymentTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         source = Path(__file__).resolve().parents[1]
         for relative in ("scripts/pi_deploy.sh", "scripts/pi_diagnostics.sh",
-                         "src/robotics_bringup/config/hardware.yaml"):
+                         "src/robotics_bringup/config/hardware.yaml",
+                         "src/robotics_bringup/config/physical_flight.yaml"):
             target = self.root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source / relative, target)

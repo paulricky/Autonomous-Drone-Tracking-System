@@ -82,7 +82,9 @@ void OperatorSession::observe(const Json& feedback, double now) {
   } else if (landing_state_ == "landed" || landing_state_ == "disarmed") {
     landing_state_ = "landing_failed";
     landing_detail_ = "ground confirmation lost";
-  } else if (feedback_.value("mode", std::string{}) == "AUTO.LAND") {
+  } else if (feedback_.value("mode", std::string{}) == "AUTO.LAND" ||
+             feedback_.value("phase", std::string{}) == "landing" ||
+             feedback_.value("phase", std::string{}) == "emergency_recovery") {
     landing_state_ = "landing";
     landing_detail_ = "controller landing mode confirmed";
   }
@@ -154,7 +156,8 @@ OperatorDecision OperatorSession::handle(const Json& m, double now) {
   }
   if (command == "DIRECTION") {
     if (!enabled_ || latched_ || !fresh(now) || !flag("ready") || !flag("airborne") ||
-        feedback_.value("mode", std::string{}) == "AUTO.TAKEOFF" ||
+        (feedback_.value("mode", std::string{}) == "AUTO.TAKEOFF" ||
+         feedback_.value("mode", std::string{}) == "PI.TAKEOFF") ||
         m.value("frame", std::string{}) != frame_ || !m.contains("operator_enabled") ||
         m["operator_enabled"] != true)
       return {"REJECTED direction: authorization, frame or flight state", {}, std::nullopt};

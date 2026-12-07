@@ -1,4 +1,4 @@
-# Commission using measured values; zero limits block flight.
+# Measured values and physical commissioning are required; startup never arms.
 uvc_stereo:
   ros__parameters:
     left_device: /dev/v4l/by-id/LEFT_OV9281_UNCONFIGURED
@@ -13,6 +13,9 @@ uvc_stereo:
     pixel_format: ''
     exposure: -1.0
     gain: -1.0
+    expected_baseline_m: 0.055
+    baseline_tolerance_m: 0.0
+    receipt_to_exposure_s: 0.0
 stereo_perception:
   ros__parameters:
     mode: external
@@ -34,6 +37,21 @@ stereo_perception:
     - 0.0
     - 0.0
     - 0.0
+    fusion_enabled: true
+    expected_baseline_m: 0.055
+    baseline_tolerance_m: 0.0
+    visual_position_variance: 0.0
+    visual_attitude_variance: 0.0
+    bias_walk_variance: 0.0
+    gyro_bias_walk_variance: 0.0
+    max_position_variance: 0.0
+    fusion_max_visual_age: 0.2
+    fusion_max_imu_gap: 0.05
+    stationary_acceleration_error: 0.0
+    stationary_rate: 0.0
+    sensor_timestamp_uncertainty_s: 0.0
+    range_variance: 0.0
+    range_ground_distance: 0.0
 autonomy_pipeline:
   ros__parameters:
     system_mode: physical
@@ -54,27 +72,53 @@ autonomy_pipeline:
     map_observation_lifetime_s: 0.3
     tracking_kp: 0.0
     tracking_kd: 0.0
+    forward_only: true
+    max_yaw_rate: 0.0
+    heading_tolerance: 0.0
+    stop_speed: 0.0
+    max_jerk: 0.0
+    actuation_latency_s: 0.0
+    localization_margin_m: 0.0
+    verified_launch_minimum: []
+    verified_launch_maximum: []
+    verified_launch_lifetime_s: 0.0
+    map_resolution_m: 0.1
+    tracking_ki: 0.0
+    tracking_integral_limit: 0.0
 deployment:
   ros__parameters:
-    controller_interface: UNCONFIGURED
+    controller_interface: cleanflight_msp
     controller_device: /dev/serial/by-id/CONTROLLER_UNCONFIGURED
     baud_rate: 0
     commissioning_record: /var/lib/robotics/config/commissioning.json
-physical_flight_adapter:
-  ros__parameters:
-    valid_takeoff_modes: []
-    controller_uid: UNCONFIGURED
-    firmware_version: 0
-    pilot_enable_channel: -1
-    pilot_enable_min: 0
-    pilot_enable_max: 0
-    max_acceleration_mps2: 0.0
-    verified_parameter_names: []
-    verified_parameter_values: []
-    vision_pose_covariance_diagonal: []
 operator_receiver:
   ros__parameters:
     key_file: /var/lib/robotics/config/operator.key
     bind_address: 0.0.0.0
     port: 7447
     reference_frame_id: UNCONFIGURED
+    require_pointing_uncertainty: true
+    maximum_pointing_angular_std_rad: 0.1
+cleanflight_adapter:
+  ros__parameters:
+    serial_device: /dev/serial/by-path/CONTROLLER_UNCONFIGURED
+    baud_rate: 115200
+    commissioning_file: /var/lib/robotics/config/cleanflight_commissioning.json
+    hardware_output_enabled: false
+    simulation_mode: false
+range_sensor:
+  ros__parameters:
+    source: unavailable
+    device: ''
+    adc_scale_v_per_count: 0.0
+    sample_latency_s: 0.0
+    downward_mount_verified: false
+    voltage_v: []
+    distance_m: []
+onboard_health:
+  ros__parameters:
+    simulation_mode: false
+    x1200_i2c_device: /dev/i2c-1
+    minimum_ups_voltage_v: 0.0
+    ups_voltage_v_per_count: 0.0
+    maximum_cpu_temperature_c: 80.0

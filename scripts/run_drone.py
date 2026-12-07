@@ -10,6 +10,7 @@ import shutil
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default=os.environ.get('DRONE_CONFIG', '/var/lib/robotics/config/physical_flight.yaml'))
+    parser.add_argument('--simulation', action='store_true', help='explicit PTY/synthetic-sensor application; no hardware output')
     args = parser.parse_args()
     if platform.system() != 'Linux':
         parser.error('physical onboard application requires Linux on the Raspberry Pi')
@@ -20,7 +21,8 @@ def main():
         parser.error('source /opt/ros/jazzy/setup.bash and the built workspace install/setup.bash')
     os.environ.setdefault('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST')
     os.execvp('ros2', ['ros2', 'run', 'robotics_core', 'drone_supervisor_node',
-                      '--ros-args', '-p', 'config_file:='+str(config)])
+                      '--ros-args', '-p', 'config_file:='+str(config),
+                      '-p', 'simulation_mode:='+str(args.simulation).lower()])
 
 
 if __name__ == '__main__':

@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -9,6 +10,122 @@
 #include <stdexcept>
 
 namespace robotics::msp {
+SerialControl::SerialControl(std::string device, int baud, bool require_pty)
+    : device_(std::move(device)), baud_(baud), require_pty_(require_pty) {
+  if (device_.empty() || (baud != 115200 && baud != 57600))
+    throw std::invalid_argument("serial path and supported explicit baud required");
+}
+SerialControl::~SerialControl() {
+  close_port();
+}
+bool SerialControl::open_port() {
+  close_port();
+  fd_ = ::open(device_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+  if (fd_ < 0)
+    return false;
+  struct stat info {};
+  termios settings{};
+  const char* tty = ::ttyname(fd_);
+  if (require_pty_ && (!tty || std::string(tty).rfind("/dev/pts/", 0) != 0)) {
+    close_port();
+    return false;
+  }
+  if (::fstat(fd_, &info) != 0 || !S_ISCHR(info.st_mode) || ::tcgetattr(fd_, &settings) != 0) {
+    close_port();
+    return false;
+  }
+  ::cfmakeraw(&settings);
+  settings.c_iflag &= ~(IXON | IXOFF | IXANY);
+  const auto speed = baud_ == 115200 ? B115200 : B57600;
+  ::cfsetispeed(&settings, speed);
+  ::cfsetospeed(&settings, speed);
+  settings.c_cflag &= ~(PARENB | CSTOPB | CSIZE | CRTSCTS);
+  settings.c_cflag |= CS8 | CLOCAL | CREAD;
+  settings.c_cc[VMIN] = 0;
+  settings.c_cc[VTIME] = 0;
+  if (::tcsetattr(fd_, TCSANOW, &settings) != 0) {
+    close_port();
+    return false;
+  }
+  parser_ = Parser{};
+  begin_ = end_ = 0;
+  return true;
+}
+void SerialControl::close_port() noexcept {
+  if (fd_ >= 0)
+    ::close(fd_);
+  fd_ = -1;
+  begin_ = end_ = 0;
+}
+bool SerialControl::read_only_command(std::uint8_t c) {
+  switch (c) {
+    case kApiVersion:
+    case kFcVariant:
+    case kFcVersion:
+    case kBoardInfo:
+    case kUid:
+    case kStatus:
+    case kRawImu:
+    case kAttitude:
+    case kRc:
+    case kAnalog:
+    case kBoxIds:
+    case kFeature:
+    case kRxMap:
+    case 34:
+    case 44:
+    case 59:
+    case 75:
+    case 77:
+    case 111:
+    case 114:
+    case 125:
+      return true;
+    default:
+      return false;
+  }
+}
+bool SerialControl::transmit(const std::vector<std::uint8_t>& bytes) {
+  if (fd_ < 0)
+    return false;
+  // A partial write is a transport fault. Do not append a new frame to a
+  // truncated packet or wait in the control callback; the FC watchdog owns loss.
+  if (::write(fd_, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size())) {
+    close_port();
+    return false;
+  }
+  return true;
+}
+bool SerialControl::query(std::uint8_t command) {
+  if (!read_only_command(command))
+    throw std::invalid_argument("unsupported MSP flight query");
+  return transmit(encode(command));
+}
+bool SerialControl::write_channels(const std::array<std::uint16_t, 8>& channels) {
+  return transmit(encode_rc_channels(channels));
+}
+std::optional<Packet> SerialControl::receive() {
+  if (fd_ < 0)
+    return std::nullopt;
+  if (begin_ == end_) {
+    pollfd event{fd_, POLLIN, 0};
+    if (::poll(&event, 1, 0) < 0 || event.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      close_port();
+      return std::nullopt;
+    }
+    const auto count = ::read(fd_, input_.data(), input_.size());
+    if (count < 0 && errno != EAGAIN && errno != EINTR)
+      close_port();
+    if (count <= 0)
+      return std::nullopt;
+    begin_ = 0;
+    end_ = static_cast<std::size_t>(count);
+  }
+  while (begin_ < end_)
+    if (auto p = parser_.push(input_[begin_++]))
+      return p;
+  return std::nullopt;
+}
 SerialTelemetry::SerialTelemetry(std::string device, int baud)
     : device_(std::move(device)), baud_(baud) {
   if (device_.empty() || (baud_ != 115200 && baud_ != 57600))

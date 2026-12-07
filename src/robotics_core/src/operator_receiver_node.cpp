@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -39,6 +40,10 @@ class OperatorReceiver final : public rclcpp::Node {
     auto port = declare_parameter("port", 7447);
     if (port < 1 || port > 65535)
       throw std::invalid_argument("invalid operator UDP port");
+    require_uncertainty_ = declare_parameter("require_pointing_uncertainty", false);
+    max_uncertainty_ = declare_parameter("maximum_pointing_angular_std_rad", .1);
+    if (!std::isfinite(max_uncertainty_) || max_uncertainty_ <= 0 || max_uncertainty_ > .26)
+      throw std::invalid_argument("invalid pointing uncertainty bound");
     sockaddr_in bind_address{};
     bind_address.sin_family = AF_INET;
     bind_address.sin_port = htons(port);
@@ -55,6 +60,7 @@ class OperatorReceiver final : public rclcpp::Node {
     authorization_ = create_publisher<std_msgs::msg::Bool>("mission/operator_authorized", 1);
     permit_ = create_publisher<std_msgs::msg::Bool>("mission/navigation_enabled", 1);
     stop_ = create_publisher<std_msgs::msg::Empty>("mission/navigation_stop", 1);
+    shutdown_ = create_publisher<std_msgs::msg::Empty>("flight/shutdown_request", 1);
     direction_ = create_publisher<geometry_msgs::msg::Vector3>("mission/direction", 1);
     feedback_ = create_subscription<std_msgs::msg::String>(
         "flight/status", 10, [this](std_msgs::msg::String::SharedPtr m) {
@@ -142,6 +148,13 @@ class OperatorReceiver final : public rclcpp::Node {
         break;
       try {
         auto m = flight::decode_operator_packet(key_, std::string(buffer, count), wall());
+        if (require_uncertainty_ && m.value("command", std::string{}) == "DIRECTION") {
+          const double sigma = m.at("angular_std_rad").get<double>();
+          const double expires = m.at("reference_valid_until").get<double>();
+          if (!std::isfinite(sigma) || sigma <= 0 || sigma > max_uncertainty_ ||
+              !std::isfinite(expires) || expires <= wall())
+            continue;
+        }
         if (!m.contains("command") || !m["command"].is_string())
           continue;
         if (m["command"] == "HELLO") {
@@ -196,6 +209,9 @@ class OperatorReceiver final : public rclcpp::Node {
       try {
         auto decision = session_.handle(m, last_packet_);
         execute(decision);
+        if (m.value("command", std::string{}) == "QUIT" &&
+            session_.response(last_packet_).at("safe_to_quit") == true)
+          shutdown_->publish(std_msgs::msg::Empty{});
         reply(decision.result);
       } catch (const std::exception&) {
         reply("REJECTED malformed operator command");
@@ -214,13 +230,15 @@ class OperatorReceiver final : public rclcpp::Node {
   }
   flight::OperatorSession session_;
   int fd_{-1};
+  bool require_uncertainty_{};
+  double max_uncertainty_{};
   bool active_{};
   sockaddr_in peer_{};
   std::string key_, token_, navigation_status_{"waiting"};
   int64_t sequence_{-1}, request_sequence_{-1}, reply_sequence_{};
   double last_packet_{-1e9};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr operation_;
-  rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr emergency_, stop_;
+  rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr emergency_, stop_, shutdown_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr permit_, authorization_;
   rclcpp::Publisher<geometry_msgs::msg::Vector3>::SharedPtr direction_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr feedback_, navigation_;

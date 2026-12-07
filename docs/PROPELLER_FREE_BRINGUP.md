@@ -194,17 +194,18 @@ controller confirmation), plus latched LANDING_FAILED. The tested controller
 contract handles rejection, stale/replayed feedback, communication/localization
 loss, pilot takeover and timeouts without guessing throttle or disarming in
 air. Only an independently verified firmware adapter may apply its documented
-fault policy. The production backend is unavailable; no aircraft descent or
-physical landing has been demonstrated. The native navigation double integrator
-does not model multirotor landing. Mocked controller descent tests exercise
-state transitions only; real firmware SITL and aircraft tests remain required.
+fault policy. This read-only bench adapter does not command descent. The native
+Cleanflight backend and Pi vertical regulator are documented in
+[physical_flight.md](physical_flight.md). No physical descent or landing has been
+demonstrated. The separate PTY/attitude-thrust simulation exercises the production
+software but does not validate real firmware or aircraft.
 
-Before flight: identify and integrate the exact supported controlled-landing
-interface; verify mode acknowledgement, progress/timeout monitoring, ground
+Before flight: commission the exact installed firmware and Pi landing regulator;
+verify measured progress/timeout monitoring, ground
 detection, grounded-only disarming and receiver/pilot override interaction.
 Verify command mapping, calibration/covariance, localization, motor configuration,
 power limits and each controller failsafe independently. No readiness setting
-can currently enable physical output.
+may substitute for measured commissioning evidence.
 
 After a future verified landing, require fresh confirmed grounded **and**
 disarmed telemetry, then an explicit Pi-local operator authorization

@@ -23,7 +23,10 @@ class VoxelMap {
   void integrate_ray(const Vec3& origin, const Vec3& endpoint, double max_range,
                      bool endpoint_is_hit = true);
   // Batch semantics: occupied endpoints take priority over free rays in the same frame.
-  void integrate_cloud(const Vec3& origin, const std::vector<Vec3>& endpoints, double max_range);
+  void integrate_cloud(const Vec3& origin, const std::vector<Vec3>& endpoints, double max_range,
+                       double observation_stamp = 0);
+  void expire_observations(double now, double maximum_age);
+  void seed_verified_free(const Vec3& lower, const Vec3& upper, double stamp, double lifetime = 0);
   VoxelMap inflated(double radius, bool inflate_unknown = false) const;
   bool segment_occupied(const Vec3& a, const Vec3& b, double spacing,
                         bool unknown_is_occupied = true, std::size_t* checks = nullptr) const;
@@ -48,5 +51,9 @@ class VoxelMap {
   double resolution_;
   std::array<std::size_t, 3> shape_{};
   std::vector<Occupancy> cells_;
+  std::vector<double> observed_at_;
+  std::vector<double> valid_until_;
+  double observation_stamp_{};
+  double verified_until_{};
 };
 }  // namespace robotics::navigation

@@ -18,7 +18,7 @@ def tracking_worker(frames, output, calibration, camera_index):
     from robotics_tools.hand_tracking.tracker import LatestFrameCamera, MediaPipeHandTracker
     from robotics_tools.hand_tracking.pointing import PointingEstimator
     tracker = MediaPipeHandTracker()
-    estimator = PointingEstimator(calibration)
+    estimator = PointingEstimator(calibration, require_current_reference=True)
     camera = LatestFrameCamera(camera_index)
     previous = 0
     try:
@@ -31,7 +31,8 @@ def tracking_worker(frames, output, calibration, camera_index):
             hand = tracker.process(frame, captured)
             direction = estimator.update(hand)
             # Capture time, never completion time: a stalled inference cannot refresh intent.
-            sample = (captured, None if direction is None else direction.tolist(), estimator.frame)
+            sample = (captured, None if direction is None else direction.tolist(), estimator.frame,
+                      estimator.observation_std if direction is not None else estimator.angular_std, estimator.expires)
             for channel, item in ((output, sample), (frames, tracker.draw(frame, hand, str(sample[1]), calibrated=True))):
                 try:
                     channel.put_nowait(item)
@@ -131,7 +132,9 @@ class Connection:
                     if now-last_send > .1:
                         sample = self.sample
                         if self.enabled and sample and now-sample[0] < .2:
-                            self.send('DIRECTION', direction=sample[1], frame=sample[2], operator_enabled=True)
+                            uncertainty = (dict(angular_std_rad=sample[3], reference_valid_until=sample[4])
+                                           if len(sample) >= 5 else {})
+                            self.send('DIRECTION', direction=sample[1], frame=sample[2], operator_enabled=True, **uncertainty)
                         else:
                             self.send('HEARTBEAT')
                         last_send = now
@@ -174,7 +177,7 @@ def main():
     parser.add_argument('--camera', type=int, default=0)
     args = parser.parse_args()
     from robotics_tools.hand_tracking.pointing import PointingEstimator
-    PointingEstimator(args.calibration)  # Fail visibly before worker startup.
+    PointingEstimator(args.calibration, require_current_reference=True)  # Fail before worker startup.
     import cv2
     import numpy as np
     context = mp.get_context('spawn')

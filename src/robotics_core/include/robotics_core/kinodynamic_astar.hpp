@@ -10,6 +10,8 @@ struct KinodynamicConfig {
   double collision_sample_dt{0.05}, heuristic_weight{1.0}, timeout_s{10.0};
   std::size_t max_expansions{100000};
   bool diagonal_accelerations{false};
+  bool forward_only{false};
+  double max_yaw_rate{.5}, heading_resolution{.25}, heading_tolerance{.08}, stop_speed{.03};
 };
 class KinodynamicAStar {
  public:

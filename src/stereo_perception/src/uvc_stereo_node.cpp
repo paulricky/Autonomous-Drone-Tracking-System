@@ -35,6 +35,14 @@ class UvcStereoNode final : public rclcpp::Node {
         timestamp_policy != "host_monotonic_receipt_ros_mapped")
       throw std::invalid_argument("invalid dual-camera configuration");
     auto calibration = ep::StereoCalibration::load(file);
+    const double expected_baseline = declare_parameter("expected_baseline_m", 0.);
+    const double baseline_tolerance = declare_parameter("baseline_tolerance_m", 0.);
+    receipt_to_exposure_ = declare_parameter("receipt_to_exposure_s", 0.);
+    if (!std::isfinite(receipt_to_exposure_) || receipt_to_exposure_ < 0 ||
+        receipt_to_exposure_ > .25)
+      throw std::invalid_argument("invalid measured receipt-to-exposure latency");
+    if (expected_baseline > 0)
+      calibration.require_baseline(expected_baseline, baseline_tolerance);
     if (calibration.provenance != "OpenCV chessboard stereo calibration" ||
         calibration.rms_error > 1.0 || calibration.left_rms_error > 1.0 ||
         calibration.right_rms_error > 1.0)
@@ -91,8 +99,9 @@ class UvcStereoNode final : public rclcpp::Node {
     const auto ros_anchor = now();
     const double monotonic_anchor =
         std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    h.stamp = ros_anchor -
-              rclcpp::Duration::from_seconds(std::max(0., monotonic_anchor - f.receive_time));
+    h.stamp =
+        ros_anchor - rclcpp::Duration::from_seconds(
+                         std::max(0., monotonic_anchor - f.receive_time) + receipt_to_exposure_);
     h.frame_id = left ? left_frame_ : right_frame_;
     (left ? left_pub_ : right_pub_)->publish(*cv_bridge::CvImage(h, "mono8", f.image).toImageMsg());
     sensor_msgs::msg::CameraInfo info;
@@ -162,6 +171,7 @@ class UvcStereoNode final : public rclcpp::Node {
   std::unique_ptr<ep::UvcCamera> left_cam_, right_cam_;
   ep::StereoCalibration calibration_;
   std::string left_frame_, right_frame_;
+  double receipt_to_exposure_{};
   std::atomic<bool> running_{false};
   std::thread left_thread_, right_thread_;
   std::mutex stats_mutex_;

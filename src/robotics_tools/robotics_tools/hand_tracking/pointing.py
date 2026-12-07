@@ -1,16 +1,24 @@
 """Index-axis estimate in explicitly calibrated landmark-reference coordinates."""
 import json
+import time
 import numpy as np
 
 
 class PointingEstimator:
-    def __init__(self, calibration):
+    def __init__(self, calibration, *, require_current_reference=False):
         with open(calibration, encoding='utf8') as f:
             config = json.load(f)
         self.frame = config['frame_id']
         self.rotation = np.asarray(config['R_wc'], dtype=float)
         # MediaPipe normalized x/y/z are an observation convention, not metric world axes.
         self.scale = np.asarray(config['landmark_axis_scale'], dtype=float)
+        self.expires = float(config.get('valid_until_unix', 0))
+        self.angular_std = float(config.get('angular_std_rad', float('inf')))
+        self.require_current_reference = require_current_reference
+        if require_current_reference and (
+                not np.isfinite(self.expires) or self.expires <= time.time() or
+                not np.isfinite(self.angular_std) or not 0 < self.angular_std < np.pi/12):
+            raise ValueError('current measured pointing reference and angular uncertainty required')
         if (not self.frame or self.rotation.shape != (3, 3) or self.scale.shape != (3,) or
                 not np.isfinite(self.rotation).all() or not np.isfinite(self.scale).all() or
                 (self.scale <= 0).any() or not np.allclose(self.rotation.T @ self.rotation, np.eye(3), atol=1e-4) or
@@ -19,6 +27,9 @@ class PointingEstimator:
         self.filtered = None
 
     def update(self, state):
+        if self.require_current_reference and time.time() >= self.expires:
+            self.filtered = None
+            return None
         if not state.detected or state.landmarks.shape != (21, 3):
             self.filtered = None
             return None
@@ -43,4 +54,6 @@ class PointingEstimator:
             self.filtered = None
             return None
         self.filtered /= n
+        residual = np.arccos(np.clip(axes @ axis, -1, 1))
+        self.observation_std = float(np.sqrt(self.angular_std**2 + np.mean(residual**2)))
         return self.filtered.copy()

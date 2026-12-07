@@ -40,6 +40,9 @@ prepare_data() {
   if [[ ! -e "$data/config/hardware.yaml" ]]; then
     cp src/robotics_bringup/config/hardware.yaml "$data/config/hardware.yaml"
   fi
+  if [[ ! -e "$data/config/physical_flight.yaml" ]]; then
+    cp src/robotics_bringup/config/physical_flight.yaml "$data/config/physical_flight.yaml"
+  fi
 }
 record_build() {
   prepare_data
@@ -129,9 +132,32 @@ run_calibration() {
     "$columns" "$rows" "$square" "/var/lib/robotics/calibration/$name/stereo.yaml" \
     "$LEFT_CAMERA_DEVICE" "$RIGHT_CAMERA_DEVICE"
 }
+run_flight() {
+  require_linux
+  prepare_data
+  : "${LEFT_CAMERA_DEVICE:?set the commissioned persistent left camera identity}"
+  : "${RIGHT_CAMERA_DEVICE:?set the commissioned persistent right camera identity}"
+  : "${FLIGHT_CONTROLLER_DEVICE:?set the commissioned persistent serial identity}"
+  local devices=() device_identities=()
+  map_device "$LEFT_CAMERA_DEVICE" /dev/v4l
+  map_device "$RIGHT_CAMERA_DEVICE" /dev/v4l
+  map_device "$FLIGHT_CONTROLLER_DEVICE" /dev/serial
+  # Only the existing I2C bus for the X1200 and, if already installed, IR ADC.
+  local bus="${ROBOTICS_I2C_DEVICE:-/dev/i2c-1}"
+  [[ "$bus" =~ ^/dev/i2c-[0-9]+$ && -c "$bus" && -r "$bus" && -w "$bus" ]] ||
+    fail "accessible existing I2C character device required: $bus"
+  devices+=(--device "$bus:$bus:rw")
+  docker run --rm -it --init --stop-timeout 15 --name "$container-flight" --network host --restart no \
+    --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}" "${devices[@]}" \
+    --mount "type=bind,src=$data/calibration,dst=/var/lib/robotics/calibration,readonly" \
+    --mount "type=bind,src=$data/config,dst=/var/lib/robotics/config,readonly" \
+    --mount "type=bind,src=$data/logs,dst=/var/log/robotics" \
+    --mount "type=bind,src=$script_dir/run_drone.py,dst=/opt/robotics/run_drone.py,readonly" \
+    "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec python3 /opt/robotics/run_drone.py --config /var/lib/robotics/config/physical_flight.yaml'
+}
 case "${1:-}" in
   flight)
-    exec python3 "$script_dir/run_drone.py" --config "${DRONE_CONFIG:-$data/config/physical_flight.yaml}"
+    run_flight
     ;;
   build)
     build_image

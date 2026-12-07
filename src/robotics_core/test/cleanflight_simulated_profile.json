@@ -1,0 +1,171 @@
+{
+  "schema": 1,
+  "firmware_family": "Cleanflight",
+  "controller_board": "SPRACINGF3_ACRO",
+  "simulated": true,
+  "evidence": {
+    "technician": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "firmware_source": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "rc_input_and_channel_map_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "angle_mode_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "aux_arm_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "ground_detector_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "serial_loss_failsafe_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "process_loss_failsafe_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "independent_recovery_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "thrust_and_voltage_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "imu_axis_scale_bias_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "timing_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE",
+    "takeoff_landing_clearance_test": "deterministic simulated fixture; NOT PHYSICAL EVIDENCE"
+  },
+  "control": {
+    "max_tilt": 0.4,
+    "max_yaw_rate": 0.6,
+    "yaw_gain": 1.0,
+    "yaw_damping": 0.2,
+    "roll_us_per_rad": 400.0,
+    "pitch_us_per_rad": 400.0,
+    "yaw_us_per_rad_s": 400.0,
+    "roll_sign": 1.0,
+    "pitch_sign": 1.0,
+    "yaw_sign": 1.0,
+    "state_max_age": 0.2,
+    "feedback_max_age": 0.2,
+    "command_max_age": 0.15,
+    "max_position_variance": 0.2,
+    "takeoff_height": 0.4,
+    "vertical_speed": 0.2,
+    "landing_speed": 0.15,
+    "ground_height": 0.25,
+    "ground_tolerance": 0.025,
+    "ground_speed": 0.08,
+    "ground_dwell": 0.5,
+    "operation_timeout": 20.0,
+    "max_acceleration": 1.0,
+    "max_jerk": 10.0,
+    "battery_min": 10.0,
+    "battery_max": 13.0,
+    "channel_map": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "max_attitude_variance": 0.1,
+    "ground_angular_speed": 0.08,
+    "neutral": [
+      1500,
+      1500,
+      1500,
+      1000,
+      1000,
+      2000,
+      1000,
+      1000
+    ],
+    "arm_aux": 4,
+    "angle_aux": 5,
+    "arm_on": 2000,
+    "arm_off": 1000,
+    "angle_on": 2000,
+    "idle_throttle": 1000,
+    "throttle_us": [
+      1000.0,
+      1400.0,
+      1800.0
+    ],
+    "specific_thrust": [
+      0.0,
+      9.80665,
+      19.6133
+    ],
+    "hold_gains": {
+      "kp": 2.0,
+      "kd": 2.0,
+      "ki": 0.1,
+      "integral_limit": 0.2,
+      "max_error": 1.0
+    }
+  },
+  "expected_packets": {
+    "1": "000113",
+    "2": "434c464c",
+    "3": "010d00",
+    "4": "535246330100",
+    "34": "0000203001012030",
+    "36": "02410000",
+    "44": "006c07dc054c040075034308",
+    "59": "01",
+    "64": "0001020304050607",
+    "75": "0164500500640000",
+    "77": "000000000000000000000000000000000000000000000000",
+    "111": "5a00464646003200000000",
+    "114": "dc05e803d007e8035005000000000000000000000000",
+    "119": "00011b",
+    "125": "0000000000",
+    "160": "010000000200000003000000"
+  },
+  "imu": {
+    "acceleration_scale": [
+      0.01,
+      0.01,
+      0.01
+    ],
+    "gyro_scale": [
+      0.001,
+      0.001,
+      0.001
+    ],
+    "acceleration_bias": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "gyro_bias": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "body_from_controller": [
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ],
+    "acceleration_variance": 0.0001,
+    "angular_variance": 0.0001,
+    "attitude_variance": 0.0001,
+    "timestamp_uncertainty_s": 0.005,
+    "sample_latency_s": 0.0
+  },
+  "navigation": {
+    "verified_launch_minimum": [
+      -1.0,
+      -1.0,
+      -0.2
+    ],
+    "verified_launch_maximum": [
+      2.0,
+      1.0,
+      1.2
+    ],
+    "verified_launch_lifetime_s": 30.0,
+    "max_velocity": 0.3,
+    "max_acceleration": 1.0,
+    "max_yaw_rate": 0.6,
+    "vehicle_clearance_m": 0.1,
+    "braking_acceleration_mps2": 1.0,
+    "actuation_latency_s": 0.05,
+    "localization_margin_m": 0.05,
+    "max_jerk": 10.0
+  }
+}

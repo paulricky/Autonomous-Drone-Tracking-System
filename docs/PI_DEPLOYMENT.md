@@ -3,6 +3,9 @@
 For the immediate ordered operator procedure, use
 [propeller-free bring-up](PROPELLER_FREE_BRINGUP.md), including local LAND,
 grounded-disarming/shutdown interlocks and explicit preflight results.
+The integrated Cleanflight primary application and its measured configuration
+contract are in [physical_flight.md](physical_flight.md). Keep bench diagnostics
+separate from actuator-authorized commissioning.
 
 The release image uses the ROS 2 Jazzy Ubuntu 24.04 base for `amd64` and `arm64`.
 Build on the Raspberry Pi 5 for the ARM64 deployment milestone. A build on
@@ -205,6 +208,23 @@ here; the reported sequence is the acquisition count, and gap counts are
 estimates. Hardware synchronization remains unverified.
 
 ## Read-only flight-controller discovery
+
+For the Cleanflight primary backend, first stop the onboard and bench serial
+owners, remove propellers and secure propulsion power. Capture the complete
+supported firmware configuration without changing settings or sending RC:
+
+```bash
+read -rp 'Persistent controller identity: ' FLIGHT_CONTROLLER_DEVICE
+read -rp 'Verified configured serial baud (57600 or 115200): ' FC_BAUD
+python3 scripts/capture_cleanflight_profile.py --device "$FLIGHT_CONTROLLER_DEVICE" \
+  --baud "$FC_BAUD" --output deployment_data/config/cleanflight_inventory_draft.json
+```
+
+This draft does not authorize output. Complete measured commissioning fields as
+specified in [physical_flight.md](physical_flight.md), save them to the configured
+`cleanflight_commissioning.json`, and retain the original inventory as evidence.
+Unsupported firmware commands fail explicitly; do not substitute guessed bytes.
+The existing read-only telemetry workflow below remains available independently.
 
 Inspect the actual controller board, firmware, and USB serial identity before
 editing `serial_device` and setting `protocol: msp_v1_read_only_candidate` and

@@ -8,6 +8,8 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <nav_msgs/msg/odometry.hpp>
+#include <nlohmann/json.hpp>
 #include <numeric>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -26,11 +28,25 @@
 #include "robotics_core/command_gate.hpp"
 #include "robotics_core/dynamics.hpp"
 #include "robotics_core/ego_optimizer.hpp"
+#include "robotics_core/forward_motion.hpp"
 #include "robotics_core/kinodynamic_astar.hpp"
 #include "robotics_core/trajectory_tracker.hpp"
 
 using namespace std::chrono_literals;
 namespace nav = robotics::navigation;
+struct RunningMetric {
+  std::size_t count{}, misses{};
+  double sum{}, maximum{};
+  void add(double value) {
+    ++count;
+    sum += value;
+    maximum = std::max(maximum, value);
+    misses += value > 20.;
+  }
+  double mean() const {
+    return count ? sum / count : 0.;
+  }
+};
 static nav::Vec3 vec(const geometry_msgs::msg::Vector3& v) {
   return {v.x, v.y, v.z};
 }
@@ -154,10 +170,13 @@ class AutonomyNode final : public rclcpp::Node {
     declare_parameter("replan_position_error", 1.0);
     declare_parameter("tracking_kp", 4.0);
     declare_parameter("tracking_kd", 2.8);
+    declare_parameter("tracking_ki", 0.);
+    declare_parameter("tracking_integral_limit", 0.);
     tracker_ = robotics::control::TrajectoryTracker(
         {get_parameter("tracking_kp").as_double(), get_parameter("tracking_kd").as_double(),
          get_parameter("max_acceleration").as_double(), 2,
-         get_parameter("state_timeout").as_double()});
+         get_parameter("state_timeout").as_double(), get_parameter("tracking_ki").as_double(),
+         get_parameter("tracking_integral_limit").as_double()});
     declare_parameter("hardware_output_enabled", false);
     declare_parameter("simulate_vehicle", true);
     declare_parameter("system_mode", "simulation");
@@ -179,6 +198,26 @@ class AutonomyNode final : public rclcpp::Node {
     declare_parameter("vehicle_clearance_m", .5);
     declare_parameter("braking_acceleration_mps2", 1.0);
     declare_parameter("map_observation_lifetime_s", .5);
+    forward_only_ = declare_parameter("forward_only", false);
+    max_yaw_rate_ = declare_parameter("max_yaw_rate", .5);
+    heading_tolerance_ = declare_parameter("heading_tolerance", .08);
+    stop_speed_ = declare_parameter("stop_speed", .03);
+    max_jerk_ = declare_parameter("max_jerk", 2.);
+    latency_ = declare_parameter("actuation_latency_s", 0.);
+    localization_margin_ = declare_parameter("localization_margin_m", 0.);
+    takeoff_height_ = declare_parameter("takeoff_height", 0.);
+    const auto verified_lo = declare_parameter("verified_launch_minimum", std::vector<double>{});
+    const auto verified_hi = declare_parameter("verified_launch_maximum", std::vector<double>{});
+    [[maybe_unused]] const double verified_lifetime =
+        declare_parameter("verified_launch_lifetime_s", 0.);
+#ifdef ROBOTICS_PHYSICAL
+    if (!forward_only_ || max_yaw_rate_ <= 0 || heading_tolerance_ <= 0 || stop_speed_ <= 0 ||
+        max_jerk_ <= 0 || latency_ <= 0 || localization_margin_ <= 0 || takeoff_height_ <= 0 ||
+        verified_lo.size() != 3 || verified_hi.size() != 3 || verified_lifetime <= 0 ||
+        verified_lifetime > 30)
+      throw std::invalid_argument(
+          "measured forward, yaw, latency, uncertainty and launch clearance limits required");
+#endif
     declare_parameter("map_minimum", std::vector<double>{-1, -2, 0});
     declare_parameter("map_maximum", std::vector<double>{7, 2, 3});
     auto lo = get_parameter("map_minimum").as_double_array();
@@ -186,7 +225,26 @@ class AutonomyNode final : public rclcpp::Node {
     if (lo.size() != 3 || hi.size() != 3 || get_parameter("vehicle_clearance_m").as_double() <= 0 ||
         get_parameter("braking_acceleration_mps2").as_double() <= 0)
       throw std::invalid_argument("invalid vehicle envelope or map bounds");
-    map_ = nav::VoxelMap({lo[0], lo[1], lo[2]}, {hi[0], hi[1], hi[2]}, .25, nav::Occupancy::kFree);
+    map_ = nav::VoxelMap({lo[0], lo[1], lo[2]}, {hi[0], hi[1], hi[2]},
+                         declare_parameter("map_resolution_m", .25), nav::Occupancy::kFree);
+    body_odometry_ = create_subscription<nav_msgs::msg::Odometry>(
+        "flight/odometry", rclcpp::SensorDataQoS().keep_last(1),
+        [this](nav_msgs::msg::Odometry::SharedPtr m) {
+          const double stamp = rclcpp::Time(m->header.stamp).seconds();
+          const auto& q = m->pose.pose.orientation;
+          if (m->header.frame_id != "map" || m->child_frame_id != "base_link" ||
+              stamp <= heading_stamp_ || stamp > now().seconds() || now().seconds() - stamp > .25 ||
+              m->pose.covariance[35] <= 0)
+            return;
+          const double length = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+          if (!std::isfinite(length) || std::abs(length - 1) > 1e-4)
+            return;
+          std::lock_guard<std::mutex> lock(mu_);
+          state_.yaw = std::atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));
+          state_.yaw_rate = m->twist.twist.angular.z;
+          heading_stamp_ = stamp;
+        });
+    clearance_pub_ = create_publisher<std_msgs::msg::String>("flight/clearance", 1);
     controller_active_sub_ = create_subscription<std_msgs::msg::Bool>(
         "flight/navigation_active", rclcpp::QoS(1).transient_local().reliable(),
         [this](std_msgs::msg::Bool::SharedPtr m) {
@@ -214,9 +272,14 @@ class AutonomyNode final : public rclcpp::Node {
             return;
           if (now().seconds() - last_intent_ < .5)
             return;
-          if (trajectory_ && nav::dot(d, last_direction_) > std::cos(.2))
+          if ((trajectory_ || aligning_ || preempting_) &&
+              nav::dot(d, last_direction_) > std::cos(.2))
             return;
           goal_ = nav::add(state_.position, nav::mul(d, declare_lookahead_));
+          if (forward_only_) {
+            aligning_ = false;
+            preempting_ = true;
+          }
           last_direction_ = d;
           last_intent_ = now().seconds();
           trajectory_.reset();
@@ -233,6 +296,11 @@ class AutonomyNode final : public rclcpp::Node {
         map_.fill(nav::Occupancy::kUnknown);
     } else
       configure_map();
+#ifdef ROBOTICS_PHYSICAL
+    map_.seed_verified_free({verified_lo[0], verified_lo[1], verified_lo[2]},
+                            {verified_hi[0], verified_hi[1], verified_hi[2]}, now().seconds(),
+                            verified_lifetime);
+#endif
     occupancy_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("mapping/occupied_voxels",
                                                                      rclcpp::SensorDataQoS());
     command_ = create_publisher<flight_interfaces::msg::ControlCommand>(
@@ -301,6 +369,48 @@ class AutonomyNode final : public rclcpp::Node {
   }
 
  private:
+  void publish_clearance() {
+    const double t = now().seconds();
+    if (t - last_clearance_calculation_ < .1) {
+      if (!cached_clearance_.empty()) {
+        std_msgs::msg::String m;
+        m.data = cached_clearance_;
+        clearance_pub_->publish(m);
+      }
+      return;
+    }
+    last_clearance_calculation_ = t;
+    bool takeoff = false, landing = false, rotation = false;
+    nav::PlanningState s;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      s = state_;
+    }
+    if (state_valid_ && t - s.stamp <= .15 && map_updates_ >= 3 &&
+        t - last_map_stamp_ <= get_parameter("map_observation_lifetime_s").as_double()) {
+      std::lock_guard<std::mutex> lock(map_mu_);
+      auto envelope =
+          map_.inflated(get_parameter("vehicle_clearance_m").as_double() + localization_margin_ +
+                            get_parameter("max_velocity").as_double() * .1,
+                        true);
+      rotation = !envelope.occupied(s.position);
+      auto top = s.position;
+      top[2] = takeoff_height_;
+      auto floor = s.position;
+      floor[2] = 0;
+      takeoff =
+          rotation && !envelope.segment_occupied(s.position, top, map_.resolution() * .2, true);
+      landing =
+          rotation && !envelope.segment_occupied(s.position, floor, map_.resolution() * .2, true);
+    }
+    std_msgs::msg::String m;
+    m.data =
+        nlohmann::json{
+            {"stamp", t}, {"takeoff", takeoff}, {"landing", landing}, {"rotation", rotation}}
+            .dump();
+    cached_clearance_ = m.data;
+    clearance_pub_->publish(m);
+  }
   void inhibit_navigation() {
     // Permanent for this process lifetime. No reset command can override LAND.
     // No descent, throttle or physical command is synthesized here.
@@ -315,7 +425,8 @@ class AutonomyNode final : public rclcpp::Node {
     publish_status("land_requested:navigation inhibited; controller landing confirmation required");
   }
   double clearance() const {
-    return get_parameter("vehicle_clearance_m").as_double() +
+    return get_parameter("vehicle_clearance_m").as_double() + localization_margin_ +
+           get_parameter("max_velocity").as_double() * latency_ +
            std::pow(get_parameter("max_velocity").as_double(), 2) /
                (2 * get_parameter("braking_acceleration_mps2").as_double());
   }
@@ -338,7 +449,7 @@ class AutonomyNode final : public rclcpp::Node {
       state_valid_ = false;
       return;
     }
-    state_ = {position, velocity, stamp};
+    state_ = {position, velocity, stamp, state_.yaw, state_.yaw_rate};
     state_valid_ = m.valid;
   }
   void on_cloud(const sensor_msgs::msg::PointCloud2& m) {
@@ -374,9 +485,10 @@ class AutonomyNode final : public rclcpp::Node {
         return;
 #ifdef ROBOTICS_PHYSICAL
       // Expire old free-space evidence, including regions now outside the stereo FOV.
-      map_.fill(nav::Occupancy::kUnknown);
+      map_.expire_observations(rclcpp::Time(m.header.stamp).seconds(),
+                               get_parameter("map_observation_lifetime_s").as_double());
 #endif
-      map_.integrate_cloud(sensor_origin, points, 8);
+      map_.integrate_cloud(sensor_origin, points, 8, rclcpp::Time(m.header.stamp).seconds());
       ++map_updates_;
       map_changed_ = true;
       last_map_stamp_ = rclcpp::Time(m.header.stamp).seconds();
@@ -439,6 +551,10 @@ class AutonomyNode final : public rclcpp::Node {
     cfg.timeout_s = get_parameter("planning_timeout").as_double();
     cfg.goal_position_tolerance = get_parameter("goal_position_tolerance").as_double();
     cfg.goal_velocity_tolerance = get_parameter("goal_velocity_tolerance").as_double();
+    cfg.forward_only = forward_only_;
+    cfg.max_yaw_rate = max_yaw_rate_;
+    cfg.heading_tolerance = heading_tolerance_;
+    cfg.stop_speed = stop_speed_;
     if (active_goal_ && active_goal_->get_goal()->position_tolerance > 0)
       cfg.goal_position_tolerance = std::min(cfg.goal_position_tolerance,
                                              double(active_goal_->get_goal()->position_tolerance));
@@ -455,15 +571,60 @@ class AutonomyNode final : public rclcpp::Node {
       return false;
     }
     std::vector<nav::Vec3> guide;
-    for (auto& s : global.states)
+    leg_partial_ = false;
+    if (forward_only_ && global.states.size() > 1 &&
+        std::abs(std::remainder(global.states[1].yaw - start.yaw, 2 * 3.141592653589793)) >
+            heading_tolerance_) {
+      aligning_ = true;
+      alignment_yaw_ = global.states[1].yaw;
+      for (std::size_t i = 2;
+           i < global.states.size() && nav::norm(global.states[i].velocity) <= stop_speed_; ++i)
+        alignment_yaw_ = global.states[i].yaw;
+      publish_status(
+          "aligning:translation inhibited until measured heading and residual motion settle");
+      return true;
+    }
+    for (const auto& s : global.states) {
+      if (forward_only_ &&
+          std::abs(std::remainder(s.yaw - start.yaw, 2 * 3.141592653589793)) > heading_tolerance_) {
+        leg_partial_ = true;
+        break;
+      }
       guide.push_back(s.position);
-    if (nav::norm(nav::sub(guide.back(), goal_)) > .01)
+    }
+    if (!leg_partial_ && nav::norm(nav::sub(guide.back(), goal_)) > .01)
       guide.push_back(goal_);
+    if (guide.size() < 2) {
+      publish_status("failed:no executable forward segment");
+      return false;
+    }
+    if (forward_only_) {
+      const nav::Vec3 axis{std::cos(start.yaw), std::sin(start.yaw), 0};
+      double free_distance = 0;
+      for (double d = map_.resolution() * .2; d <= 8; d += map_.resolution() * .2) {
+        if (collision_map.occupied(nav::add(start.position, nav::mul(axis, d))))
+          break;
+        free_distance = d;
+      }
+      cfg.max_velocity = std::min(
+          cfg.max_velocity,
+          nav::observable_speed_limit(free_distance, localization_margin_, latency_,
+                                      get_parameter("braking_acceleration_mps2").as_double()));
+      if (cfg.max_velocity <= stop_speed_ || nav::norm(start.velocity) > cfg.max_velocity) {
+        publish_status("failed:insufficient observable stopping distance");
+        return false;
+      }
+    }
     while (guide.size() < 4)
       guide.insert(guide.end() - 1, nav::mul(nav::add(guide[guide.size() - 2], guide.back()), .5));
     const nav::DynamicLimits limits{cfg.max_velocity, cfg.max_acceleration};
-    auto local =
-        nav::EgoOptimizer().optimize(guide, collision_map, std::max(5., global.cost * 1.8), limits);
+    nav::EgoConfig optimization;
+    optimization.endpoint_velocity_constraints = true;
+    if (forward_only_)
+      optimization.timeout_s = get_parameter("planning_timeout").as_double();
+    auto local = nav::EgoOptimizer(optimization)
+                     .optimize(guide, collision_map, std::max(5., global.cost * 1.8), limits,
+                               start.velocity);
     last_optimization_ms_ = local.optimization_time_s * 1000;
     if (!local.success && use_perception_map_) {
       // The unconstrained smoothness cost can cut a global route's corners.
@@ -472,13 +633,20 @@ class AutonomyNode final : public rclcpp::Node {
         nav::EgoConfig recovery;
         recovery.guidance_weight = guidance_weight;
         recovery.collision_weight = 1000.0;
+        recovery.endpoint_velocity_constraints = true;
+        recovery.timeout_s = optimization.timeout_s;
         auto candidate = nav::EgoOptimizer(recovery).optimize(
-            guide, collision_map, std::max(5., global.cost * 1.8), limits);
+            guide, collision_map, std::max(5., global.cost * 1.8), limits, start.velocity);
         last_optimization_ms_ += candidate.optimization_time_s * 1000;
         local = std::move(candidate);
         if (local.success)
           break;
       }
+    }
+    if (local.success && forward_only_ &&
+        !nav::forward_curve(*local.trajectory, start.yaw, heading_tolerance_, max_jerk_)) {
+      local.success = false;
+      local.message = "forward/yaw/jerk curve feasibility rejected";
     }
     if (!local.success) {
       ps.state = ps.FAILED;
@@ -489,6 +657,8 @@ class AutonomyNode final : public rclcpp::Node {
       return false;
     }
     trajectory_ = local.trajectory;
+    trajectory_yaw_ = start.yaw;
+    leg_goal_ = guide.back();
     trajectory_start_ = now();
     ++trajectory_id_;
     publish_trajectory();
@@ -513,6 +683,9 @@ class AutonomyNode final : public rclcpp::Node {
       set(p.position, s.position);
       set(p.velocity, s.velocity);
       set(p.acceleration, s.acceleration);
+      p.heading = trajectory_yaw_;
+      p.heading_rate = 0;
+      p.translation_enabled = true;
       msg.points.push_back(p);
     }
     trajectory_pub_->publish(msg);
@@ -559,6 +732,8 @@ class AutonomyNode final : public rclcpp::Node {
             blend(vec(a.acceleration), vec(b.acceleration)), stamp};
   }
   void control() {
+    if (forward_only_)
+      publish_clearance();
     if (landing_latched_)
       return;
     if (sensor_loss_at_ > 0) {
@@ -666,6 +841,45 @@ class AutonomyNode final : public rclcpp::Node {
         publish_status("waiting:localization");
       return;
     }
+    if (forward_only_) {
+      if (now().seconds() - heading_stamp_ > .15) {
+        brake();
+        publish_status("failed:heading feedback stale");
+        return;
+      }
+      if (preempting_) {
+        brake();
+        if (nav::norm(s.velocity) > stop_speed_)
+          return;
+        preempting_ = false;
+        attempted_ = false;
+      }
+      if (aligning_) {
+        flight_interfaces::msg::ControlCommand hold;
+        hold.header.stamp = now();
+        hold.header.frame_id = "map";
+        hold.trajectory_id = trajectory_id_;
+        hold.braking = true;
+        hold.heading = alignment_yaw_;
+        hold.heading_valid = true;
+        command_->publish(hold);
+        if (std::abs(std::remainder(s.yaw - alignment_yaw_, 2 * 3.141592653589793)) <=
+                heading_tolerance_ &&
+            std::abs(s.yaw_rate) <= max_yaw_rate_ * .1 && nav::norm(s.velocity) <= stop_speed_) {
+          aligning_ = false;
+          attempted_ = false;
+        }
+        return;
+      }
+      if (trajectory_ && std::abs(std::remainder(s.yaw - trajectory_yaw_, 2 * 3.141592653589793)) >
+                             heading_tolerance_) {
+        brake();
+        trajectory_.reset();
+        aligning_ = true;
+        alignment_yaw_ = trajectory_yaw_;
+        return;
+      }
+    }
     if (!trajectory_) {
       if (!attempted_) {
         attempted_ = true;
@@ -675,6 +889,15 @@ class AutonomyNode final : public rclcpp::Node {
       return;
     }
     double elapsed = (now() - trajectory_start_).seconds();
+    if (forward_only_ && leg_partial_ && elapsed >= trajectory_->duration() &&
+        nav::norm(nav::sub(s.position, leg_goal_)) <
+            get_parameter("goal_position_tolerance").as_double() &&
+        nav::norm(s.velocity) <= stop_speed_) {
+      brake();
+      trajectory_.reset();
+      attempted_ = false;
+      return;
+    }
     if (use_perception_map_ && map_changed_) {
       map_changed_ = false;
       if (active_unsafe(elapsed)) {
@@ -725,7 +948,7 @@ class AutonomyNode final : public rclcpp::Node {
     }
     const auto callback_begin = std::chrono::steady_clock::now();
     if (last_control_ != std::chrono::steady_clock::time_point{})
-      control_intervals_ms_.push_back(
+      control_intervals_ms_.add(
           std::chrono::duration<double, std::milli>(callback_begin - last_control_).count());
     last_control_ = callback_begin;
     double t = std::clamp(elapsed, 0., trajectory_->duration());
@@ -773,6 +996,8 @@ class AutonomyNode final : public rclcpp::Node {
     msg.header.stamp = now();
     msg.header.frame_id = "map";
     msg.trajectory_id = trajectory_id_;
+    msg.heading = trajectory_yaw_;
+    msg.heading_valid = forward_only_;
     set(msg.acceleration, c->acceleration);
     command_->publish(msg);
     if (awaiting_replan_control_) {
@@ -783,7 +1008,7 @@ class AutonomyNode final : public rclcpp::Node {
                                   .count();
       awaiting_replan_control_ = false;
     }
-    callback_times_ms_.push_back(
+    callback_times_ms_.add(
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - callback_begin)
             .count());
     if (active_goal_) {
@@ -829,14 +1054,6 @@ class AutonomyNode final : public rclcpp::Node {
     }
   }
   void report_metrics(const nav::PlanningState& s) {
-    auto mean = [](const std::vector<double>& v) {
-      return v.empty() ? 0. : std::accumulate(v.begin(), v.end(), 0.) / v.size();
-    };
-    auto maximum = [](const std::vector<double>& v) {
-      return v.empty() ? 0. : *std::max_element(v.begin(), v.end());
-    };
-    std::size_t misses = std::count_if(control_intervals_ms_.begin(), control_intervals_ms_.end(),
-                                       [](double x) { return x > 20.0; });
     RCLCPP_INFO(
         get_logger(),
         "metrics planning_ms=%.6f optimization_ms=%.6f pipeline_ms=%.6f integrated_replan_ms=%.6f "
@@ -844,9 +1061,9 @@ class AutonomyNode final : public rclcpp::Node {
         "control_max_ms=%.6f deadline_misses=%zu callback_mean_ms=%.6f callback_max_ms=%.6f",
         last_planning_ms_, last_optimization_ms_, last_pipeline_ms_, integrated_replan_ms_,
         replans_, std::sqrt(tracking_error_squared_ / std::max<std::size_t>(1, tracking_samples_)),
-        max_tracking_error_, nav::norm(nav::sub(s.position, goal_)), mean(control_intervals_ms_),
-        maximum(control_intervals_ms_), misses, mean(callback_times_ms_),
-        maximum(callback_times_ms_));
+        max_tracking_error_, nav::norm(nav::sub(s.position, goal_)), control_intervals_ms_.mean(),
+        control_intervals_ms_.maximum, control_intervals_ms_.misses, callback_times_ms_.mean(),
+        callback_times_ms_.maximum);
   }
   builtin_interfaces::msg::Time state_stamp() {
     builtin_interfaces::msg::Time t;
@@ -870,6 +1087,8 @@ class AutonomyNode final : public rclcpp::Node {
     m.header.frame_id = "map";
     m.trajectory_id = trajectory_id_;
     m.braking = true;
+    m.heading = state_.yaw;
+    m.heading_valid = forward_only_ && now().seconds() - heading_stamp_ < .15;
     nav::Vec3 a{};
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -903,7 +1122,7 @@ class AutonomyNode final : public rclcpp::Node {
   double last_map_stamp_{}, last_map_ms_{}, last_planning_ms_{}, last_optimization_ms_{},
       last_pipeline_ms_{}, integrated_replan_ms_{}, tracking_error_squared_{},
       max_tracking_error_{};
-  std::vector<double> control_intervals_ms_, callback_times_ms_;
+  RunningMetric control_intervals_ms_, callback_times_ms_;
   std::chrono::steady_clock::time_point last_control_{}, replan_event_begin_{};
   std::mutex mu_, map_mu_;
   std::mutex reference_mu_;
@@ -921,6 +1140,15 @@ class AutonomyNode final : public rclcpp::Node {
   rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr land_request_, navigation_stop_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr navigation_inhibit_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr occupancy_pub_;
+  bool forward_only_{}, aligning_{}, preempting_{}, leg_partial_{};
+  double max_yaw_rate_{}, heading_tolerance_{}, stop_speed_{}, max_jerk_{}, latency_{},
+      localization_margin_{};
+  double takeoff_height_{}, heading_stamp_{}, alignment_yaw_{}, trajectory_yaw_{};
+  nav::Vec3 leg_goal_{};
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr body_odometry_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr clearance_pub_;
+  double last_clearance_calculation_{};
+  std::string cached_clearance_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;
