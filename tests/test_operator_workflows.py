@@ -19,7 +19,7 @@ import pytest
 import yaml
 
 from robotics_tools.operator_app import RemoteMaintenance
-from robotics_tools.operator_service import OperatorService, MaintenanceLease, observation_state
+from robotics_tools.operator_service import OperatorService, MaintenanceLease, observation_state, decode_observation
 from robotics_tools.perception.calibration_session import CaptureSettings
 
 
@@ -54,6 +54,30 @@ def checkerboard():
         for x in range(10):
             image[60+y*40:60+(y+1)*40, 100+x*40:100+(x+1)*40] = 30 if (x+y)%2 else 220
     return image
+
+
+def test_plain_navigation_status_and_invalid_numeric_measurements(service):
+    instance, _ = service
+    value = decode_observation('tracking')
+    instance.observation('mission/status', value)
+    observed = instance.snapshot()['observations']['mission/status']
+    assert observed['valid'] and observed['value']['detail'] == 'tracking'
+    assert decode_observation('{"connected":true}') == {'connected': True}
+    assert decode_observation({'covariance': [float('nan')]})['invalid'] is True
+
+
+def test_ros_diagnostic_byte_levels_preserve_preview_interlock(service):
+    instance, settings = service
+    for level in ('\x00', b'\x00', 0):
+        acquisition(instance, settings)
+        status = dict(instance.diagnostics['uvc_acquisition'][0], level=level)
+        instance.observation('perception/diagnostics', {'status': [status]})
+        instance.require_preview()
+        assert instance.snapshot()['observations']['perception/diagnostics']['value']['status'][0]['level'] == 0
+    status['level'] = '\x02'
+    instance.observation('perception/diagnostics', {'status': [status]})
+    with pytest.raises(ValueError, match='acquisition-only'):
+        instance.require_preview()
 
 
 def load_pair(service, image):

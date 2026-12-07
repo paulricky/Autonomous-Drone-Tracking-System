@@ -1,5 +1,6 @@
 """Native synthetic perception -> actual ROS -> operator JSON stream workflows."""
 import base64
+import fcntl
 import json
 import os
 import queue
@@ -30,6 +31,8 @@ def test_actual_ros_bridge_selective_depth_failure_reconnect_and_export(tmp_path
         process = subprocess.Popen([sys.executable, '-u', '-m', 'robotics_tools.operator_service',
             '--data', str(tmp_path/'persistent'), '--config', str(tmp_path/'hardware.yaml')],
             env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=bridge_log, text=True, bufsize=1)
+        # A small real pipe makes slow-consumer backpressure deterministic.
+        fcntl.fcntl(process.stdout.fileno(), fcntl.F_SETPIPE_SZ, 4096)
         def reader():
             for line in process.stdout:
                 while pause_reader.is_set():
@@ -88,7 +91,10 @@ def test_actual_ros_bridge_selective_depth_failure_reconnect_and_export(tmp_path
         time.sleep(2)
         assert native.poll() is None
         assert service.poll() is None
+        delayed = request('hello')
+        time.sleep(.3)
         pause_reader.clear()
+        wait_for(lambda p: any(r.get('id')==delayed for r in p.get('replies', [])))
         wait_for(lambda p: bool(p.get('snapshot', {}).get('images')) and processed_frames(p)>before+3)
         # Invalid commands cannot become an alternative controller path.
         rejected = request('ARM')

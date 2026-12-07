@@ -9,7 +9,7 @@ import time
 import pytest
 
 rclpy = pytest.importorskip("rclpy")
-from diagnostic_msgs.msg import DiagnosticArray
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 from sensor_msgs.msg import Image
 from rclpy.qos import qos_profile_sensor_data
 
@@ -75,7 +75,7 @@ def test_native_depth_metrics_rate_limit_disconnect_and_client_cleanup(tmp_path)
             last = next(s for a in reversed(diagnostics) for s in a.status
                         if s.message == "camera disconnected")
             values = {v.key: v.value for v in last.values}
-            assert last.level == 2
+            assert last.level == DiagnosticStatus.ERROR
             assert float(values["observation_age_s"]) > .5
             assert "corrective_action" in values
             assert "unverified" in values["timestamp_provenance"] or "synthetic" in values["timestamp_provenance"]

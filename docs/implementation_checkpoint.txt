@@ -3,6 +3,7 @@ BASELINE
 - Branch: main
 - Initial working-tree state: clean
 - Existing validation evidence: GitHub ROS 2 Jazzy CI success for initial SHA, run 47743111200 (observed using gh). Local Intel Darwin; .venv available; Jazzy absent.
+- Usage-limit recovery: user preserved first pass as 396a443e7c7b252ad164cdc212ee058fb3c352d2; clean tree on resume. Its remote ARM64 source build passed; build-test failed because the new Tk workflow lacked its CI dependency. Current focused corrections remain uncommitted.
 
 ARCHITECTURE
 - Authoritative production entry points: scripts/run_drone.py -> native drone_supervisor_node -> physical_flight.launch.py; scripts/run_hand_control.py -> MediaPipe worker + authenticated UDP operator_receiver_node.
@@ -12,9 +13,9 @@ ARCHITECTURE
 - Decisions: reuse ROS acquisition and production diagnostics; bounded selective previews; extend existing operator entry point.
 
 REQUIREMENTS
-- Completed IDs: BASE-01 initial baseline; BASE-02 core production trace (INTEGRATED existing).
-- Active IDs: BASE-03, REG-01, CAL-01..05, DIAG-01..03, APP-01..04, DASH-01..04, DEP-01..03, COMM-01..02, READY-01..02, LOG-01, PERF-01..02.
-- Pending IDs: full INT/NAV acceptance; TEST-01..04; DOC-01..02; WP7 final release gates.
+- Completed software units: BASE-01..03, HW/ARCH/SAFE contracts, UX/CAL/DIAG/COMM/INT/NAV/APP/DASH/READY/PERF/LOG workflows and focused regression coverage; see matrix for evidence and separate physical limits.
+- Active IDs: TEST-03/04 exact final remote/platform gates; final Git authorization. DOC/REG/deployment software checks complete locally.
+- Pending IDs: final Git authorization and exact-revision remote CI; native Pi/physical evidence is independently UNVERIFIED.
 - Blocked evidence: no connected Pi/cameras/controller. Cached AMD64 Jazzy Docker available with approved access. Native Pi/physical/ARM64 checks remain UNVERIFIED, not missing software. Final remote CI needs exact committed revision/authorized Git workflow.
 
 CHANGES
@@ -26,8 +27,11 @@ CHANGES
 VALIDATION
 - Passed checks: all6 ROS Jazzy AMD64 packages compile (cached inert Docker, 6m19s); full native clang-format18 gate; actual native calibration solver workflow7passed (subsequent added rectification-fault case passes Mac); local combined CAL/pointing tests24passed1native-skip; Mac functional Tk calibration/inspection/delete/readiness workflow passed after PNG correction; latest device/schema/service focused13passed. Source-only Python compilation and diff checks pass.
 - Resolved validation failures: baseline sandbox device access (unchanged tests pass escalated); Tk PPM rendering -> PNG; service session metadata key; unavailable telemetry classified stale -> unavailable; new ROS bridge fixture used outside-image pixel -> actual320x240 centre; incompatible cached symlink install -> reuse normal install with AMENT_CMAKE_SYMLINK_INSTALL=OFF, no cache deletion.
-- Checks running/pending: actual ROS JSON bridge test; complete colcon/Python/native scenario+headless simulation gates; final image build/inert lifecycle; exact final formatting/diff review. Logs /private/tmp/cleanflight-validation/.
-- Last validated revision: initial SHA remote; uncommitted source tree for current local tests. Source freeze for final validation, changes only for observed failures.
+- Resume validation: complete colcon result 134 tests, zero failures/skips; final Python+real native solver+Xvfb GUI suite145passed1optionalDocker-skip; omitted Docker identity test separately1passed on harmless null/zero/random devices. Actual ROS bridge passes with4096-byte stdout pipe, stalled client, preserved reply, native processing progress, reconnect/export. Native static/disconnect smoke pass with every fault-injection check true, zero collisions. Final native formatting and shell syntax pass. Intel Mac functional Tk test passes. Headless simulation completes goal with zero collisions (existing Axes3D namespace warning retained).
+- Resume corrections: CI explicitly installs Tk/Xvfb/xauth and executes the unchanged full suite under Xvfb (stronger coverage, same jobs/targets); ROS diagnostic IDL bytes normalized for preview interlock; plain navigation text accepted without hiding invalid numeric data; deterministic real-pipe backpressure test; pointing-reference capture/missing-key safety tests.
+- Deployment evidence: AMD64 source fingerprint d4d11418c4bfa5d8f8f436ab01d8d3200c7056f7. First image sha256:5de992d8137322772d78da08128ab78a9e11baa6064a5d82a4528b25364c0146; actual production --pull update also built newer-base image sha256:6037e8454ccdc984f86071b9a2c8827ee812e8356a9ca5bfac3cc520519828f5. Real start/status/stop/restart/update/rollback all passed; distinct container IDs and restored configuration verified, calibration/operations markers survived, no devices attached, test containers cleaned. All134 ROS tests also pass inside the updated image. Artifacts /private/tmp/cleanflight-validation/{final-deployment-lifecycle.log,updated-image-ros-tests.log,deployment-lifecycle-9sbuyyj8/}.
+- Environment corrections: reuse /tmp/robotics-venv for MuJoCo; run clang-format under /work to find .clang-format; direct simulation artifacts to writable /artifacts. These are harness corrections, not suppressed failures. Earlier pre-injection navigation failure retained in release-native-navigation; successful runs carry complete injected-fault evidence and preserve native failure thresholds.
+- Last validated revision: 396a443 plus focused uncommitted corrections; native C++ unchanged. Native build reused; all other relevant checks execute final source.
 - Release gate: preserve all existing workflow/build/platform/assertion coverage; complete applicable CI-equivalent checks on final source. Never label release validated with failing or unexecuted required checks. Remote checks tied to exact commit; unavailable checks UNVERIFIED with reasons.
 
 REQUIREMENTS MATRIX (compact; platform/physical evidence remains separate)
@@ -35,17 +39,18 @@ REQUIREMENTS MATRIX (compact; platform/physical evidence remains separate)
 - BASE-03/REG-01: IN_PROGRESS; this matrix and corrected-gap inventory; final regression review pending.
 - HW-01/02, ARCH-01/02, SAFE-01/02: INTEGRATED existing contracts preserved; native controller/range/estimator/navigation source + tests. Actual identity/ADC/power/sensing envelope outstanding physical evidence.
 - UX-01, CAL-01/02/03/04/05: AUTOMATED_TESTS_PASSED for dataset/native solver/Tk workflow; operator_app -> operator_service -> existing UVC streams/native calibrate; tests/test_calibration_session.py, tests/test_operator_workflows.py, native calibration tests. Native UVC real-device load and printed-board measurements PHYSICALLY_UNVERIFIED.
-- DIAG-01/02/03, PERF-01/02: IMPLEMENTED/INTEGRATED; actual native publications -> selected service subscriptions -> image/depth/map/trajectory/metrics UI. test_perception_diagnostics_ros.py and test_operator_bridge_ros.py final execution pending. Pi timing unmeasured; host-receipt is not exposure synchronization.
+- DIAG-01/02/03, PERF-01/02: AUTOMATED_TESTS_PASSED; actual native publications -> selected service subscriptions -> image/depth/map/trajectory/metrics UI. Both native diagnostic/bridge ROS tests pass, including actual slow-consumer backpressure and continued production progress. Pi timing unmeasured; host-receipt is not exposure synchronization.
 - COMM-01/02: AUTOMATED_TESTS_PASSED for typed evidence21domains/config persistence/readiness; operations.py + UI parameter table; tests/test_operations.py/device/service. Native commissioning profile remains separate; measurements never authorize output.
-- INT-01/02/03, NAV-01: Existing native operator/controller/pipeline preserved; actual package fault/integration tests + static/disconnect scenarios final execution pending. No unverified physical controller behaviors claimed.
-- APP-01/02/03/04, DASH-01/02/03/04: INTEGRATED; primary run_hand_control -> Tk + unchanged authenticated UDP, same webcam/reference worker, shared SSH ROS adapter; Mac Tk functional test passes; final complete suites pending. Physical Wi-Fi/camera test outstanding.
+- INT-01/02/03, NAV-01: AUTOMATED_TESTS_PASSED; existing native operator/controller/pipeline and authorization/fault tests preserved; all package tests and static/disconnect scenarios pass. No unverified physical controller behaviors claimed.
+- APP-01/02/03/04, DASH-01/02/03/04: AUTOMATED_TESTS_PASSED; primary run_hand_control -> Tk + unchanged authenticated UDP, same webcam/reference worker, shared SSH ROS adapter; Mac and Linux Xvfb functional tests pass with current full suites. Physical Wi-Fi/webcam/camera measurements outstanding.
 - READY-01/02: AUTOMATED_TESTS_PASSED; advisory evidence mode checks separate from authoritative native gates; intentionally inhibited backend classified BLOCKED, unobserved values UNVERIFIED.
-- DEP-01/02/03: IMPLEMENTED/INTEGRATED; production tooling/OCI revisions/persistence/schema/update/rollback; focused tests pass; final image and actual inert lifecycle pending. Native ARM64/Pi not yet observed for new revision.
+- DEP-01/02/03: AUTOMATED_TESTS_PASSED and AMD64_PLATFORM_VALIDATED; real production tooling/OCI revisions/persistence/schema/update/rollback, image construction and actual inert lifecycle pass. Newer-base image all134 ROS tests pass. Native ARM64/Pi not yet observed for final uncommitted follow-up.
 - LOG-01: IMPLEMENTED/INTEGRATED; persistent bounded operations sessions/native-state changes/export; Docker logs rotate3x10MiB; repeated-export/persistence tests pass. Existing ROS logs retained, no new flight authority.
 - TEST-01/02/03/04: IN_PROGRESS; existing ros2-ci.yml unchanged; final frozen-source CI-equivalent checks running; remote/platform results cannot be inferred.
 - DOC-01/02: IMPLEMENTED; docs/OPERATOR_GUIDE.md authoritative; README/physical/deployment contradictions reconciled; links/commands reviewed.
 
 NEXT
-- Exact next action: collect corrected actual ROS bridge result, resolve only observed defects, complete native/Python/scenario final validation; independent deployment agent waits for compute then builds image and exercises inert lifecycle.
-- Root: review runtime service/UI fault handling, consolidate evidence; no fresh audit. Diagnostics agent focused final service/UI review; operations owns cached Docker build/test outputs; deployment owns image lifecycle after operations releases memory.
-- Remaining release validation: final full source checks, Docker image/lifecycle, authorized commit/push and exact remote CI if permitted; native Pi and physical commissioning remain independently UNVERIFIED.
+- Exact next action: obtain the pending explicit authorization to commit/push the seven reviewed follow-up files on main; run exact final build-test/arm64-source-build and resolve observed failures. Async authorization question already issued; no answer is approval. No further source investigation/build repetition is required absent a new failure.
+- Final local gate:145Python tests passed (native solver + actual Tk via Xvfb), omitted real Docker mapping separately passed;134ROS tests passed both cached workspace and updated image; Mac Tk passed; static/disconnect fault evidence passed; headless simulation goal complete/no collisions; native clang-format18, shell syntax, Python compilation and diff checks passed. Current git HEAD396a443 plus reviewed local follow-up; final exact remote CI UNVERIFIED.
+- Root now owns remaining work; prior agents interrupted by usage limit. No background build/test outputs may be concurrently mutated. Source is frozen except observed defect fixes; checkpoint/docs may update without invalidating production fingerprint.
+- Remaining release validation: image/lifecycle then concrete Git permission if needed under AGENTS.md, exact final remote build-test/arm64-source-build. Native Pi execution, fixed-hardware identity/ADC/measurements and supervised commissioning remain independently UNVERIFIED.

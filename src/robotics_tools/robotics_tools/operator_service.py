@@ -92,6 +92,20 @@ def image_packet(image):
     return base64.b64encode(encoded).decode()
 
 
+def decode_observation(value):
+    """ROS String topics support plain status text as well as structured JSON."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = {'detail': value}
+    try:
+        json.dumps(value, allow_nan=False)
+    except (ValueError, TypeError):
+        return {'detail': 'Invalid/nonfinite production measurement; inspect covariance, frames and source diagnostics', 'invalid': True}
+    return value
+
+
 class OperatorService:
     """Pure service operations; ROS callbacks only replace bounded latest values."""
     def __init__(self, root, config, subscribe=lambda view: None):
@@ -128,6 +142,14 @@ class OperatorService:
         with self.lock:
             if topic in ('perception/diagnostics', 'diagnostics'):
                 for status in value.get('status', []):
+                    # Jazzy's IDL `byte` becomes a one-character string in
+                    # message_to_ordereddict, while direct fixtures use integers.
+                    level = status.get('level')
+                    if isinstance(level, str) and len(level) == 1:
+                        level = ord(level)
+                    elif isinstance(level, bytes) and len(level) == 1:
+                        level = level[0]
+                    status = dict(status, level=level if type(level) is int else 2)
                     self.diagnostics[status['name']] = (status, time.monotonic())
                 value = {'status': [status for status, received in self.diagnostics.values() if time.monotonic()-received < 2]}
             self.observations[topic] = (value, time.monotonic())
@@ -524,11 +546,7 @@ def main():
                         ('visual_odometry', Odometry), ('flight/odometry', Odometry),
                         ('perception/state_estimate', VehicleState), ('planning/trajectory', TimedTrajectory)):
         def receive(message, topic=topic):
-            try:
-                value = json.loads(message.data) if isinstance(message, String) else message_to_ordereddict(message)
-                json.dumps(value, allow_nan=False)
-            except (ValueError, TypeError):
-                value = {'detail': message.data if isinstance(message, String) else 'Invalid/nonfinite production measurement; inspect covariance, frames and source diagnostics', 'invalid': True}
+            value = decode_observation(message.data if isinstance(message, String) else message_to_ordereddict(message))
             service.observation(topic, value)
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
             reliability=ReliabilityPolicy.RELIABLE) if topic in ('planning/trajectory', 'flight_controller/identity') else qos_profile_sensor_data
