@@ -291,12 +291,16 @@ class CleanflightAdapter final : public rclcpp::Node {
       pending_ = -1;
     }
     if (link_->connected() && pending_ < 0) {
-      auto it = std::min_element(queries_.begin(), queries_.end(),
-                                 [](const auto& a, const auto& b) { return a.next < b.next; });
-      if (it != queries_.end() && it->next <= t && link_->query(it->command)) {
-        pending_ = it->command;
+      // Earliest deadline among due queries. Configuration refresh must not
+      // create a burst that starves the 50 Hz attitude/IMU feedback stream.
+      Query* due = nullptr;
+      for (auto& query : queries_)
+        if (query.next <= t && (!due || query.next + query.period < due->next + due->period))
+          due = &query;
+      if (due && link_->query(due->command)) {
+        pending_ = due->command;
         pending_time_ = t;
-        it->next = t + it->period;
+        due->next = t + due->period;
       }
     }
     feedback_.connected =
@@ -311,7 +315,7 @@ class CleanflightAdapter final : public rclcpp::Node {
     // This is the authenticated session lease, NOT fictitious independent RC readback.
     feedback_.pilot_enabled = authorization_live_ && t - authorization_time_ < .6;
     if (t - authorization_time_ > .6)
-      control_->authorize(false, t);
+      control_->authorize(false, authorization_time_);
     auto result = control_->update(t, observation_, feedback_);
     if (t - last_write_ >= .02) {
       last_write_ = t;
@@ -325,43 +329,46 @@ class CleanflightAdapter final : public rclcpp::Node {
     std_msgs::msg::Bool active;
     active.data = result.navigation_active && (output_enabled_ || simulation_);
     active_->publish(active);
-    flight::Json report{{"backend", "cleanflight_msp"},
-                        {"simulated", simulation_},
-                        {"hardware_output_enabled", output_enabled_},
-                        {"ready", result.ready && (output_enabled_ || simulation_)},
-                        {"connected", feedback_.connected},
-                        {"identity_verified", feedback_.identity_verified},
-                        {"parameters_verified", feedback_.settings_verified},
-                        {"pilot_enabled", feedback_.pilot_enabled},
-                        {"pilot_enable_source",
-                         "authenticated session; independent recovery is commissioning evidence"},
-                        {"armed", feedback_.armed},
-                        {"arm_feedback_source", "MSP_STATUS ARM flag via MSP_BOXIDS"},
-                        {"ground", result.ground},
-                        {"ground_source", "commissioned range+state+stationary dwell estimate"},
-                        {"ground_physically_verified", false},
-                        {"airborne", result.airborne},
-                        {"navigation_active", result.navigation_active},
-                        {"phase", flight::phase_name(result.phase)},
-                        {"mode", result.phase == flight::FlightPhase::TakingOff ? "PI.TAKEOFF"
-                                 : result.phase == flight::FlightPhase::Landing ? "PI.LAND"
-                                                                                : "ANGLE"},
-                        {"takeoff_allowed", result.ready && result.ground},
-                        {"localization_valid", observation_.localized},
-                        {"sensors_available", observation_.attitude_valid},
-                        {"emergency", result.emergency},
-                        {"navigation_fault", result.phase == flight::FlightPhase::Fault},
-                        {"detail", result.detail},
-                        {"state_age_s", t - observation_.stamp},
-                        {"position", observation_.position},
-                        {"velocity", observation_.velocity},
-                        {"rpy", observation_.rpy},
-                        {"position_variance", observation_.position_variance},
-                        {"attitude_variance", observation_.attitude_variance},
-                        {"range_m", observation_.range},
-                        {"range_age_s", t - observation_.range_stamp},
-                        {"last_transport_ack_age_s", ack_time_ > 0 ? t - ack_time_ : -1},
-                        {"blocked_reasons", result.ready ? "" : result.detail}};
+    flight::Json report{
+        {"backend", "cleanflight_msp"},
+        {"simulated", simulation_},
+        {"hardware_output_enabled", output_enabled_},
+        {"ready", result.ready && (output_enabled_ || simulation_)},
+        {"connected", feedback_.connected},
+        {"identity_verified", feedback_.identity_verified},
+        {"parameters_verified", feedback_.settings_verified},
+        {"pilot_enabled", feedback_.pilot_enabled},
+        {"pilot_enable_source",
+         "authenticated session; independent recovery is commissioning evidence"},
+        {"armed", feedback_.armed},
+        {"arm_feedback_source", "MSP_STATUS ARM flag via MSP_BOXIDS"},
+        {"ground", result.ground},
+        {"ground_source", "commissioned range+state+stationary dwell estimate"},
+        {"ground_physically_verified", false},
+        {"airborne", result.airborne},
+        {"navigation_active", result.navigation_active},
+        {"phase", flight::phase_name(result.phase)},
+        {"mode", result.phase == flight::FlightPhase::TakingOff ? "PI.TAKEOFF"
+                 : result.phase == flight::FlightPhase::Landing ? "PI.LAND"
+                                                                : "ANGLE"},
+        {"takeoff_allowed", result.ready && result.ground},
+        {"localization_valid",
+         observation_.localized && t - observation_.stamp <= profile_.control.state_max_age},
+        {"sensors_available",
+         observation_.attitude_valid && t - observation_.stamp <= profile_.control.state_max_age},
+        {"emergency", result.emergency},
+        {"navigation_fault", result.phase == flight::FlightPhase::Fault},
+        {"detail", result.detail},
+        {"state_age_s", t - observation_.stamp},
+        {"position", observation_.position},
+        {"velocity", observation_.velocity},
+        {"rpy", observation_.rpy},
+        {"position_variance", observation_.position_variance},
+        {"attitude_variance", observation_.attitude_variance},
+        {"range_m", observation_.range},
+        {"range_age_s", t - observation_.range_stamp},
+        {"last_transport_ack_age_s", ack_time_ > 0 ? t - ack_time_ : -1},
+        {"blocked_reasons", result.ready ? "" : result.detail}};
     std_msgs::msg::String m;
     m.data = report.dump();
     status_->publish(m);

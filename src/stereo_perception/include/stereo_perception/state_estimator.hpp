@@ -33,8 +33,8 @@ struct FusedState {
   double stamp{}, last_visual{}, attitude_variance{}, angular_variance{};
   bool initialized{}, healthy{};
 };
-// Stereo-only relative odometry, initialized from configured camera extrinsics.
-// No simulator state, IMU, global correction, or loop closure enters this class.
+// Relative stereo odometry with optional measured IMU/range fusion in a bounded
+// delayed-state history. No simulator truth enters estimation.
 class StateEstimator {
  public:
   explicit StateEstimator(cv::Matx44d initial_pose = camera_pose({0, 0, 1}));

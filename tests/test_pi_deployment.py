@@ -15,7 +15,7 @@ class PiDeploymentTest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         source = Path(__file__).resolve().parents[1]
-        for relative in ("scripts/pi_deploy.sh", "scripts/pi_diagnostics.sh",
+        for relative in ("scripts/pi_deploy.sh", "scripts/pi_diagnostics.sh", "scripts/run_drone.py",
                          "src/robotics_bringup/config/hardware.yaml",
                          "src/robotics_bringup/config/physical_flight.yaml"):
             target = self.root / relative
@@ -114,6 +114,36 @@ else:
                 self.assert_mappings(run, variables)
                 self.assertNotIn("--privileged", run)
                 self.assertIn(f"type=bind,src={self.root}/data/calibration,dst=/var/lib/robotics/calibration,readonly", run)
+
+    def test_single_flight_application_maps_selected_usb_and_existing_i2c_only(self):
+        self.fixture_devices()
+        # Isolate the bus-name check while retaining actual kernel char-device checks.
+        script = self.root/'scripts/pi_deploy.sh'
+        script.write_text(script.read_text().replace('^/dev/i2c-[0-9]+$', '^/dev/null$'))
+        self.env['ROBOTICS_I2C_DEVICE'] = '/dev/null'
+        result = self.run_script('flight')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = self.calls()[-1]
+        mappings = [run[i+1] for i, value in enumerate(run) if value == '--device']
+        self.assertEqual(len(mappings), 4)
+        self.assertIn('/dev/null:/dev/null:rw', mappings)
+        for variable in ('LEFT_CAMERA_DEVICE', 'RIGHT_CAMERA_DEVICE', 'FLIGHT_CONTROLLER_DEVICE'):
+            original = self.env[variable]
+            resolved = str(Path(original).resolve())
+            self.assertIn(f'{resolved}:{resolved}:rwm', mappings)
+            self.assertIn(f'type=bind,src={resolved},dst={original}', run)
+        self.assertNotIn('--privileged', run)
+        self.assertIn('exec python3 /opt/robotics/run_drone.py', ' '.join(run))
+        self.assertIn(f'type=bind,src={self.root}/data/config,dst=/var/lib/robotics/config,readonly', run)
+        self.assertTrue((self.root/'data/config/physical_flight.yaml').is_file())
+
+    def test_flight_rejects_missing_i2c_before_container_launch(self):
+        self.fixture_devices()
+        self.env['ROBOTICS_I2C_DEVICE'] = '/dev/i2c-999999'
+        result = self.run_script('flight')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('existing I2C character device', result.stderr)
+        self.assertFalse(self.calls())
 
     def test_capture_preserves_original_identities_and_calibration_is_offline(self):
         self.fixture_devices()

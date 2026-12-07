@@ -178,8 +178,8 @@ CleanflightProfile CleanflightProfile::load(const nlohmann::json& record) {
       p.sample_latency > p.control.feedback_max_age)
     throw std::invalid_argument("measured serial sample latency required");
   for (int axis = 0; axis < 3; ++axis)
-    if (!std::isfinite(p.acceleration_scale[axis]) || p.acceleration_scale[axis] <= 0 ||
-        !std::isfinite(p.gyro_scale[axis]) || p.gyro_scale[axis] <= 0 ||
+    if (!std::isfinite(p.acceleration_scale[axis]) || p.acceleration_scale[axis] == 0 ||
+        !std::isfinite(p.gyro_scale[axis]) || p.gyro_scale[axis] == 0 ||
         !std::isfinite(p.acceleration_bias[axis]) || !std::isfinite(p.gyro_bias[axis]))
       throw std::invalid_argument("measured IMU scales and biases required");
   for (double variance :
