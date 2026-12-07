@@ -20,7 +20,7 @@ inline void validate_camera_identity(const std::string& path) {
 }
 
 inline dev_t character_device_identity(const std::string& path) {
-  struct stat info{};
+  struct stat info {};
   if (::stat(path.c_str(), &info) != 0)
     throw std::system_error(errno, std::generic_category(), "cannot stat device " + path);
   if (!S_ISCHR(info.st_mode))

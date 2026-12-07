@@ -60,7 +60,8 @@ TEST(CameraDevices, DeviceNumbersMatchAcrossDifferentInodes) {
   const auto duplicate = (root / "duplicate").string();
   // Reuse device numbers already allowed by Docker's device policy. Invented
   // V4L2 numbers are intentionally inaccessible without mapping real hardware.
-  struct stat null_info{}, zero_info{};
+  struct stat null_info {
+  }, zero_info{};
   ASSERT_EQ(::stat("/dev/null", &null_info), 0);
   ASSERT_EQ(::stat("/dev/zero", &zero_info), 0);
   ASSERT_NE(null_info.st_rdev, zero_info.st_rdev);
@@ -70,7 +71,8 @@ TEST(CameraDevices, DeviceNumbersMatchAcrossDifferentInodes) {
   }
   ASSERT_EQ(::mknod(right.c_str(), S_IFCHR | 0600, zero_info.st_rdev), 0);
   ASSERT_EQ(::mknod(duplicate.c_str(), S_IFCHR | 0600, null_info.st_rdev), 0);
-  struct stat left_info{}, duplicate_info{};
+  struct stat left_info {
+  }, duplicate_info{};
   ASSERT_EQ(::stat(left.c_str(), &left_info), 0);
   ASSERT_EQ(::stat(duplicate.c_str(), &duplicate_info), 0);
   ASSERT_NE(left_info.st_ino, duplicate_info.st_ino);

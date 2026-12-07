@@ -26,7 +26,7 @@ class MspTelemetryNode final : public rclcpp::Node {
     if (declare_parameter("hardware_output_enabled", false))
       throw std::invalid_argument("MSP telemetry node has no actuator output path");
     if (enabled_) {
-      struct stat info{};
+      struct stat info {};
       const auto separator = device.find_last_of('/');
       const auto directory = device.substr(0, separator);
       const auto name = separator == std::string::npos ? "" : device.substr(separator + 1);
