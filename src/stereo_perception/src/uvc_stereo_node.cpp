@@ -3,7 +3,6 @@
 #include <chrono>
 #include <cv_bridge/cv_bridge.hpp>
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
-#include <filesystem>
 #include <iterator>
 #include <mutex>
 #include <rclcpp/rclcpp.hpp>
@@ -11,6 +10,7 @@
 #include <sensor_msgs/msg/image.hpp>
 #include <thread>
 
+#include "stereo_perception/camera_devices.hpp"
 #include "stereo_perception/stereo_pipeline.hpp"
 namespace ep = robotics::perception;
 // Acquisition only. Shared perception_node synchronizes payloads and processes all sources.
@@ -28,20 +28,12 @@ class UvcStereoNode final : public rclcpp::Node {
     double fps = declare_parameter("fps", 20.), exposure = declare_parameter("exposure", -1.),
            gain = declare_parameter("gain", -1.);
     auto format = declare_parameter("pixel_format", "");
-    if (left.find("UNCONFIGURED") != std::string::npos ||
-        right.find("UNCONFIGURED") != std::string::npos)
-      throw std::invalid_argument("measured persistent left and right camera paths are required");
-    if (!std::filesystem::exists(left) || !std::filesystem::exists(right))
-      throw std::invalid_argument("one or both configured camera device paths are unavailable");
+    ep::validate_camera_devices(left, right);
     if (width < 16 || height < 16 || width > 4096 || height > 4096 || !std::isfinite(fps) ||
         fps <= 0 || fps > 240 || left == right || left_frame_ != "left_camera_optical_frame" ||
         right_frame_ != "right_camera_optical_frame" ||
-        timestamp_policy != "host_monotonic_receipt_ros_mapped" ||
-        (left.rfind("/dev/v4l/by-id/", 0) != 0 && left.rfind("/dev/v4l/by-path/", 0) != 0) ||
-        (right.rfind("/dev/v4l/by-id/", 0) != 0 && right.rfind("/dev/v4l/by-path/", 0) != 0))
+        timestamp_policy != "host_monotonic_receipt_ros_mapped")
       throw std::invalid_argument("invalid dual-camera configuration");
-    if (std::filesystem::equivalent(left, right))
-      throw std::invalid_argument("left and right camera paths resolve to the same video device");
     auto calibration = ep::StereoCalibration::load(file);
     if (calibration.provenance != "OpenCV chessboard stereo calibration" ||
         calibration.rms_error > 1.0 || calibration.left_rms_error > 1.0 ||

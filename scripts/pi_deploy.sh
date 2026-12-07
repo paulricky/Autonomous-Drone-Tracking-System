@@ -8,10 +8,31 @@ data="${ROBOTICS_DATA_DIR:-$PWD/deployment_data}"
 bench_container="${ROBOTICS_BENCH_CONTAINER:-robotics-bench}"
 fail() { echo "deployment: $*" >&2; exit 2; }
 require_linux() { [[ "$(uname -s)" == Linux ]] || fail "physical device commands require the Linux Pi host"; }
-require_camera() {
-  [[ "$1" == /dev/v4l/by-id/* || "$1" == /dev/v4l/by-path/* ]] ||
-    fail "camera requires a persistent /dev/v4l/by-id or by-path identity: $1"
-  [[ -e "$1" ]] || fail "camera device unavailable: $1"
+require_identity() {
+  local device="$1" directory="$2" name="${1##*/}"
+  [[ "${device%/*}" == "$directory/by-id" || "${device%/*}" == "$directory/by-path" ]] &&
+    [[ -n "$name" && "$name" != . && "$name" != .. && "$device" != *UNCONFIGURED* &&
+       "$device" != *','* && "$device" != *$'\n'* && "$device" != *$'\r'* ]] ||
+    fail "invalid persistent device identity under $directory/by-id or by-path: $device"
+}
+map_device() {
+  local device="$1" resolved identity
+  require_identity "$device" "$2"
+  resolved="$(readlink -e -- "$device")" || fail "device unavailable: $device"
+  [[ "$resolved" == /dev/* && "$resolved" != *':'* && "$resolved" != *','* &&
+     "$resolved" != *$'\n'* && "$resolved" != *$'\r'* ]] || fail "invalid resolved device: $resolved"
+  [[ -c "$resolved" && -r "$resolved" && -w "$resolved" ]] ||
+    fail "device must be an accessible read/write character device: $device"
+  identity="$(stat -L -c '%t:%T' -- "$resolved")" || fail "cannot stat device: $device"
+  local previous
+  for previous in "${device_identities[@]-}"; do
+    [[ "$identity" != "$previous" ]] || fail "duplicate device identity (major:minor $identity): $device"
+  done
+  device_identities+=("$identity")
+  # Docker --device uses ':' as a separator, including in its destination.
+  # Bind the same node at its persistent name using --mount's CSV syntax.
+  devices+=(--device "$resolved:$resolved:rwm"
+    --mount "type=bind,src=$resolved,dst=$device")
 }
 prepare_data() {
   mkdir -p "$data/calibration" "$data/logs" "$data/config"
@@ -48,24 +69,16 @@ run_hardware() {
   local launch="$1"
   shift
   prepare_data
-  local devices=()
+  local devices=() device_identities=()
   if [[ "$launch" == "uvc_stereo.launch.py" || "$launch" == "hardware_integration.launch.py" || "$launch" == "sensor_diagnostics.launch.py" ]]; then
     : "${LEFT_CAMERA_DEVICE:?set LEFT_CAMERA_DEVICE to a persistent /dev/v4l/by-id or by-path entry}"
     : "${RIGHT_CAMERA_DEVICE:?set RIGHT_CAMERA_DEVICE to a persistent /dev/v4l/by-id or by-path entry}"
-    require_camera "$LEFT_CAMERA_DEVICE"
-    require_camera "$RIGHT_CAMERA_DEVICE"
-    [[ "$(readlink -f "$LEFT_CAMERA_DEVICE")" != "$(readlink -f "$RIGHT_CAMERA_DEVICE")" ]] ||
-      fail "left and right identities resolve to the same camera"
-    devices+=(--device "$LEFT_CAMERA_DEVICE:$LEFT_CAMERA_DEVICE")
-    devices+=(--device "$RIGHT_CAMERA_DEVICE:$RIGHT_CAMERA_DEVICE")
+    map_device "$LEFT_CAMERA_DEVICE" /dev/v4l
+    map_device "$RIGHT_CAMERA_DEVICE" /dev/v4l
   fi
   if [[ "$launch" == "read_only_telemetry.launch.py" || "$launch" == "hardware_integration.launch.py" || "$launch" == "sensor_diagnostics.launch.py" ]]; then
     : "${FLIGHT_CONTROLLER_DEVICE:?set FLIGHT_CONTROLLER_DEVICE to a persistent /dev/serial/by-id entry}"
-    [[ -e "$FLIGHT_CONTROLLER_DEVICE" &&
-       ( "$FLIGHT_CONTROLLER_DEVICE" == /dev/serial/by-id/* ||
-         "$FLIGHT_CONTROLLER_DEVICE" == /dev/serial/by-path/* ) ]] ||
-      fail "persistent serial device unavailable or invalid: $FLIGHT_CONTROLLER_DEVICE"
-    devices+=(--device "$FLIGHT_CONTROLLER_DEVICE:$FLIGHT_CONTROLLER_DEVICE")
+    map_device "$FLIGHT_CONTROLLER_DEVICE" /dev/serial
   fi
   docker run --rm -it --init --stop-timeout 10 --name "$bench_container" --network host --restart no --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}" \
     "${devices[@]}" \
@@ -79,18 +92,16 @@ run_capture() {
   require_linux
   : "${LEFT_CAMERA_DEVICE:?set LEFT_CAMERA_DEVICE to a persistent video path}"
   : "${RIGHT_CAMERA_DEVICE:?set RIGHT_CAMERA_DEVICE to a persistent video path}"
-  require_camera "$LEFT_CAMERA_DEVICE"
-  require_camera "$RIGHT_CAMERA_DEVICE"
-  [[ "$(readlink -f "$LEFT_CAMERA_DEVICE")" != "$(readlink -f "$RIGHT_CAMERA_DEVICE")" ]] ||
-    fail "left and right identities resolve to the same camera"
+  local devices=() device_identities=()
+  map_device "$LEFT_CAMERA_DEVICE" /dev/v4l
+  map_device "$RIGHT_CAMERA_DEVICE" /dev/v4l
   local width="${1:?width required}" height="${2:?height required}" fps="${3:?fps required}"
   local tolerance="${4:?maximum pair delta in milliseconds required}" count="${5:?pair count required}"
   local name="${6:-capture_$(date -u +%Y%m%dT%H%M%SZ)}" format="${7:-}"
   [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || fail "capture name must contain only letters, digits, underscores or hyphens"
   prepare_data
   docker run --rm -it --init --stop-timeout 10 --network host \
-    --device "$LEFT_CAMERA_DEVICE:$LEFT_CAMERA_DEVICE" \
-    --device "$RIGHT_CAMERA_DEVICE:$RIGHT_CAMERA_DEVICE" \
+    "${devices[@]}" \
     --mount "type=bind,src=$data/calibration,dst=/var/lib/robotics/calibration" \
     "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec ros2 run stereo_perception capture_stereo "$@"' \
     capture_stereo "$LEFT_CAMERA_DEVICE" "$RIGHT_CAMERA_DEVICE" "$width" "$height" "$fps" "$tolerance" "$count" "/var/lib/robotics/calibration/$name" ${format:+"$format"}
@@ -101,6 +112,10 @@ run_calibration() {
   [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || fail "invalid capture name"
   : "${LEFT_CAMERA_DEVICE:?set LEFT_CAMERA_DEVICE to the captured left identity}"
   : "${RIGHT_CAMERA_DEVICE:?set RIGHT_CAMERA_DEVICE to the captured right identity}"
+  # Offline calibration preserves recorded names and requires no live devices.
+  require_identity "$LEFT_CAMERA_DEVICE" /dev/v4l
+  require_identity "$RIGHT_CAMERA_DEVICE" /dev/v4l
+  [[ "$LEFT_CAMERA_DEVICE" != "$RIGHT_CAMERA_DEVICE" ]] || fail "duplicate camera identity"
   prepare_data
   [[ -f "$data/calibration/$name/manifest.csv" ]] || fail "capture manifest unavailable: $name"
   awk -F, -v left="$LEFT_CAMERA_DEVICE" -v right="$RIGHT_CAMERA_DEVICE" \

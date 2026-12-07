@@ -2,9 +2,10 @@
 
 from pathlib import Path
 import math
+import os
+import stat
 
 import yaml
-from launch.substitutions import LaunchConfiguration
 
 
 def _params(config, node):
@@ -17,7 +18,25 @@ def _params(config, node):
     return value
 
 
+def validate_device(device, directory):
+    """Validate a persistent name; stat follows symlinks and container bind mounts."""
+    if (not isinstance(device, str) or
+            device.rsplit("/", 1)[0] not in (directory + "/by-id", directory + "/by-path") or
+            device.rsplit("/", 1)[-1] in ("", ".", "..") or
+            "UNCONFIGURED" in device or any(char in device for char in ",\r\n\0")):
+        raise ValueError(f"invalid persistent device path: {device}")
+    try:
+        info = os.stat(device)
+        if not stat.S_ISCHR(info.st_mode) or not os.access(device, os.R_OK | os.W_OK):
+            raise ValueError(f"device must be an accessible read/write character device: {device}")
+    except OSError as error:
+        raise ValueError(f"persistent device path unavailable: {device}: {error}") from error
+    return info.st_rdev
+
+
 def validate(context, *, cameras=False, telemetry=False, integrated=False):
+    from launch.substitutions import LaunchConfiguration
+
     path = Path(LaunchConfiguration("config").perform(context))
     with path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
@@ -27,10 +46,9 @@ def validate(context, *, cameras=False, telemetry=False, integrated=False):
         camera = _params(config, "uvc_stereo")
         perception = _params(config, "stereo_perception")
         left, right = (camera.get(f"{side}_device", "") for side in ("left", "right"))
-        for label, device in (("left", left), ("right", right)):
-            if not isinstance(device, str) or not device.startswith(("/dev/v4l/by-id/", "/dev/v4l/by-path/")) or "UNCONFIGURED" in device or not Path(device).exists():
-                raise ValueError(f"{label} camera: persistent device path missing or unavailable: {device}")
-        if Path(left).resolve() == Path(right).resolve():
+        left_identity = validate_device(left, "/dev/v4l")
+        right_identity = validate_device(right, "/dev/v4l")
+        if left_identity == right_identity:
             raise ValueError("left and right paths refer to the same camera")
         calibration = camera.get("calibration_file", "")
         if not calibration or "UNCONFIGURED" in calibration or not Path(calibration).is_file():
@@ -56,8 +74,9 @@ def validate(context, *, cameras=False, telemetry=False, integrated=False):
             raise ValueError("read-only MSP transport must be explicitly enabled with output disabled")
         if controller.get("protocol") not in ("legacy_msp_v1_candidate", "msp_v1_read_only_candidate"):
             raise ValueError("MSP v1 candidate protocol must be selected explicitly")
-        if not isinstance(device, str) or not device.startswith(("/dev/serial/by-id/", "/dev/serial/by-path/")) or "UNCONFIGURED" in device or not Path(device).exists():
-            raise ValueError(f"persistent serial device missing or unavailable: {device}")
+        serial_identity = validate_device(device, "/dev/serial")
+        if cameras and serial_identity in (left_identity, right_identity):
+            raise ValueError("serial and camera paths refer to the same character device")
     if integrated:
         controller = _params(config, "msp_telemetry")
         autonomy = _params(config, "autonomy_pipeline")

@@ -1,6 +1,7 @@
 #include <iostream>
 #include <opencv2/imgcodecs.hpp>
 
+#include "stereo_perception/camera_devices.hpp"
 #include "stereo_perception/stereo_pipeline.hpp"
 int main(int argc, char** argv) {
   if (argc != 9) {
@@ -9,6 +10,10 @@ int main(int argc, char** argv) {
     return 2;
   }
   try {
+    // Calibration is offline: validate the recorded names without requiring
+    // the original camera hardware to be connected or mapped into Docker.
+    robotics::perception::validate_camera_identity(argv[7]);
+    robotics::perception::validate_camera_identity(argv[8]);
     std::vector<cv::String> left_paths, right_paths;
     cv::glob(argv[1], left_paths);
     cv::glob(argv[2], right_paths);

@@ -1,7 +1,10 @@
 """Verify preflight rejects configuration before any transport starts."""
 from pathlib import Path
 import tempfile
+import stat
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from launch import LaunchContext
 import yaml
@@ -28,6 +31,45 @@ class HardwareConfigTest(unittest.TestCase):
     def test_disabled_serial_rejected(self):
         with self.assertRaisesRegex(ValueError, "explicitly enabled"):
             self.check_config(telemetry=True)
+
+    def test_duplicate_camera_device_numbers_rejected_before_calibration(self):
+        camera = self.config["uvc_stereo"]["ros__parameters"]
+        camera.update(left_device="/dev/v4l/by-path/usb-0:1.0-left",
+                      right_device="/dev/v4l/by-path/usb-0:1.2-right")
+        # Different node inodes and persistent paths, same major/minor.
+        with patch("robotics_bringup.hardware_config.os.stat", side_effect=[
+                SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=123, st_ino=1),
+                SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=123, st_ino=2)]), \
+                patch("robotics_bringup.hardware_config.os.access", return_value=True):
+            with self.assertRaisesRegex(ValueError, "same camera"):
+                self.check_config(cameras=True)
+
+    def test_distinct_devices_keep_mounting_and_output_interlocks(self):
+        camera = self.config["uvc_stereo"]["ros__parameters"]
+        perception = self.config["stereo_perception"]["ros__parameters"]
+        controller = self.config["msp_telemetry"]["ros__parameters"]
+        camera.update(left_device="/dev/v4l/by-path/usb-0:1.0-left",
+                      right_device="/dev/v4l/by-path/usb-0:1.2-right")
+        controller.update(transport_enabled=True, protocol="msp_v1_read_only_candidate",
+                          serial_device="/dev/serial/by-path/usb-0:1.4-controller",
+                          controller_board="bench inventory", firmware_family="bench inventory",
+                          firmware_version="bench inventory")
+        with tempfile.NamedTemporaryFile() as calibration, \
+                patch("robotics_bringup.hardware_config.validate_device", side_effect=lambda device, _: {
+                    camera["left_device"]: 19, camera["right_device"]: 21,
+                    controller["serial_device"]: 22}[device]):
+            camera["calibration_file"] = perception["calibration_file"] = calibration.name
+            with self.assertRaisesRegex(ValueError, "mounting transform"):
+                self.check_config(cameras=True)
+            perception["mounting_verified"] = True
+            self.assertEqual(self.check_config(cameras=True, telemetry=True, integrated=True), [])
+            controller["hardware_output_enabled"] = True
+            with self.assertRaisesRegex(ValueError, "output disabled"):
+                self.check_config(cameras=True, telemetry=True, integrated=True)
+            controller["hardware_output_enabled"] = False
+            self.config["physical_command_gate"]["ros__parameters"]["emergency_stop"] = False
+            with self.assertRaisesRegex(ValueError, "emergency stop active"):
+                self.check_config(cameras=True, telemetry=True, integrated=True)
 
     def test_integrated_bringup_requires_identity_and_closed_output(self):
         controller = self.config["msp_telemetry"]["ros__parameters"]

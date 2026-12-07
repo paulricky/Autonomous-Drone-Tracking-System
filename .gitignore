@@ -21,3 +21,4 @@ benchmark_results/*
 !benchmark_results/.gitkeep
 calibration_data/**/*.npz
 calibration_data/**/*.json
+AGENTS.md

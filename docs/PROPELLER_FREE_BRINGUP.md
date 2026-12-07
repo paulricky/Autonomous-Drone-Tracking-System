@@ -52,6 +52,11 @@ telemetry in this session. All commands below keep actuator output disabled.
    camera USB serials require fixed USB-port `by-path` identities. Keep those
    ports and left/right assignment fixed. Confirm selected modes on **both**
    cameras; defaults in hardware.yaml are provisional, not measured support.
+   Keep the original persistent paths, including any colons, in the exported
+   variables and configuration. Deployment resolves nodes for Docker `--device`
+   and bind-mounts each node at its original name inside the container. Direct
+   `/dev/videoN` names remain invalid calibration identities. See
+   [device mapping and exact commands](PI_DEPLOYMENT.md#identify-and-calibrate-cameras).
 
 4. Capture stationary checkerboard pairs at varied distances, positions and
    tilts. Supply measured board dimensions and supported capture settings:

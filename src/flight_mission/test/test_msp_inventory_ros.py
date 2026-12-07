@@ -17,6 +17,31 @@ from flight_interfaces.msg import MspControllerIdentity, MspRawTelemetry, Flight
 
 @pytest.mark.skipif(platform.system() != "Linux" or os.geteuid() != 0,
                     reason="persistent serial fixture requires isolated root Linux container")
+@pytest.mark.parametrize("kind", ["missing", "regular", "directory", "nonpersistent"])
+def test_msp_rejects_invalid_device_before_transport(tmp_path, kind):
+    path = Path("/dev/serial/by-path") / f"robotics-test-{os.getpid()}:invalid"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "serial"
+    if kind == "regular":
+        target.write_text("not a serial character device")
+    elif kind == "directory":
+        target.mkdir()
+    path.symlink_to(target)
+    try:
+        device = "/dev/null" if kind == "nonpersistent" else str(path)
+        result = subprocess.run([
+            "ros2", "run", "robotics_core", "msp_telemetry_node", "--ros-args",
+            "-p", "transport_enabled:=true", "-p", "hardware_output_enabled:=false",
+            "-p", "protocol:=msp_v1_read_only_candidate", "-p", "serial_device:=" + device,
+        ], text=True, capture_output=True, timeout=10)
+        assert result.returncode != 0
+        assert "accessible persistent serial character device" in result.stdout + result.stderr
+    finally:
+        path.unlink()
+
+
+@pytest.mark.skipif(platform.system() != "Linux" or os.geteuid() != 0,
+                    reason="persistent serial fixture requires isolated root Linux container")
 @pytest.mark.parametrize("profile", ["modern", "legacy", "unsupported_api"])
 def test_msp_identity_telemetry_and_disconnect_are_read_only(tmp_path, profile):
     master, slave = pty.openpty()

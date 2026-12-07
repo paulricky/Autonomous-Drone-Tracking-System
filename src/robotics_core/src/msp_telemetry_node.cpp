@@ -1,5 +1,7 @@
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <chrono>
-#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -24,13 +26,21 @@ class MspTelemetryNode final : public rclcpp::Node {
     if (declare_parameter("hardware_output_enabled", false))
       throw std::invalid_argument("MSP telemetry node has no actuator output path");
     if (enabled_) {
+      struct stat info{};
+      const auto separator = device.find_last_of('/');
+      const auto directory = device.substr(0, separator);
+      const auto name = separator == std::string::npos ? "" : device.substr(separator + 1);
       if ((protocol != "legacy_msp_v1_candidate" && protocol != "msp_v1_read_only_candidate") ||
-          device.empty() || device.find("UNCONFIGURED") != std::string::npos ||
-          !std::filesystem::exists(device) ||
-          (device.rfind("/dev/serial/by-id/", 0) != 0 &&
-           device.rfind("/dev/serial/by-path/", 0) != 0))
+          name.empty() || name == "." || name == ".." ||
+          device.find("UNCONFIGURED") != std::string::npos ||
+          device.find_first_of(",\r\n") != std::string::npos ||
+          device.find('\0') != std::string::npos ||
+          (directory != "/dev/serial/by-id" && directory != "/dev/serial/by-path") ||
+          ::stat(device.c_str(), &info) != 0 || !S_ISCHR(info.st_mode) ||
+          ::access(device.c_str(), R_OK | W_OK) != 0)
         throw std::invalid_argument(
-            "read-only MSP requires an explicit candidate protocol and existing serial device");
+            "read-only MSP requires an explicit candidate protocol and accessible persistent "
+            "serial character device");
       serial_ = std::make_unique<robotics::msp::SerialTelemetry>(device, baud);
     }
     status_ = create_publisher<flight_interfaces::msg::FlightControllerStatus>(

@@ -54,6 +54,126 @@ elif a[0] == "build":
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
+    def fixture_devices(self):
+        # Keep real kernel character-device checks without writing host /dev.
+        # Only the persistent directory roots in the isolated script are changed.
+        script = self.root / "scripts/pi_deploy.sh"
+        text = script.read_text()
+        for directory in ("/dev/v4l", "/dev/serial"):
+            text = text.replace(directory, str(self.root) + directory)
+        script.write_text(text)
+        for variable, directory, name, target in (
+                ("LEFT_CAMERA_DEVICE", "v4l", "usb-0:1.0-left", "/dev/null"),
+                ("RIGHT_CAMERA_DEVICE", "v4l", "usb-0:1.2-right", "/dev/zero"),
+                ("FLIGHT_CONTROLLER_DEVICE", "serial", "usb-0:1.4-controller", "/dev/random")):
+            path = self.root / "dev" / directory / "by-path" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(target)
+            self.env[variable] = str(path)
+        # Implement the GNU utility interfaces on macOS too. Device type/access
+        # are still checked by Bash against the real nodes, without opening them.
+        self.executable("readlink", '''#!/usr/bin/env python3
+from pathlib import Path
+import sys
+try: print(Path(sys.argv[-1]).resolve(strict=True))
+except OSError: sys.exit(1)
+''')
+        self.executable("stat", '''#!/usr/bin/env python3
+import os, sys
+info = os.stat(sys.argv[-1])
+if os.environ.get("MOCK_SAME_RDEV"):
+    print("51:13")
+else:
+    print(f"{os.major(info.st_rdev):x}:{os.minor(info.st_rdev):x}")
+''')
+
+    def assert_mappings(self, run, variables):
+        mappings = [run[i + 1] for i, value in enumerate(run) if value == "--device"]
+        self.assertEqual(len(mappings), len(variables))
+        for variable in variables:
+            original = self.env[variable]
+            resolved = str(Path(original).resolve())
+            self.assertIn(f"{resolved}:{resolved}:rwm", mappings)
+            self.assertIn(f"type=bind,src={resolved},dst={original}", run)
+        # Every --device has exactly source, destination and permissions fields;
+        # colons in persistent identities occur only in --mount arguments.
+        self.assertTrue(all(len(mapping.split(":")) == 3 for mapping in mappings))
+
+    def test_colon_paths_mapped_for_all_hardware_launches(self):
+        self.fixture_devices()
+        for command, variables in (
+                ("camera", ("LEFT_CAMERA_DEVICE", "RIGHT_CAMERA_DEVICE")),
+                ("telemetry", ("FLIGHT_CONTROLLER_DEVICE",)),
+                ("sensors", ("LEFT_CAMERA_DEVICE", "RIGHT_CAMERA_DEVICE", "FLIGHT_CONTROLLER_DEVICE")),
+                ("integration", ("LEFT_CAMERA_DEVICE", "RIGHT_CAMERA_DEVICE", "FLIGHT_CONTROLLER_DEVICE"))):
+            with self.subTest(command=command):
+                result = self.run_script(command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                run = self.calls()[-1]
+                self.assert_mappings(run, variables)
+                self.assertNotIn("--privileged", run)
+                self.assertIn(f"type=bind,src={self.root}/data/calibration,dst=/var/lib/robotics/calibration,readonly", run)
+
+    def test_capture_preserves_original_identities_and_calibration_is_offline(self):
+        self.fixture_devices()
+        result = self.run_script("capture", "640", "480", "20", "5", "20", "board", "YUYV")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = self.calls()[-1]
+        self.assert_mappings(run, ("LEFT_CAMERA_DEVICE", "RIGHT_CAMERA_DEVICE"))
+        self.assertEqual(run[-10:], ["capture_stereo", self.env["LEFT_CAMERA_DEVICE"],
+                                    self.env["RIGHT_CAMERA_DEVICE"], "640", "480", "20", "5", "20",
+                                    "/var/lib/robotics/calibration/board", "YUYV"])
+        capture = self.root / "data/calibration/board"
+        capture.mkdir()
+        (capture / "manifest.csv").write_text(
+            "pair,left_device,right_device,left_monotonic_s,right_monotonic_s,delta_s\n"
+            f"0,{self.env['LEFT_CAMERA_DEVICE']},{self.env['RIGHT_CAMERA_DEVICE']},1,1,0\n")
+        for variable in ("LEFT_CAMERA_DEVICE", "RIGHT_CAMERA_DEVICE"):
+            Path(self.env[variable]).unlink()
+        result = self.run_script("calibrate", "board", "7", "5", "0.04")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--device", self.calls()[-1])
+        self.assertEqual(self.calls()[-1][-2:], [self.env["LEFT_CAMERA_DEVICE"], self.env["RIGHT_CAMERA_DEVICE"]])
+        self.env["RIGHT_CAMERA_DEVICE"] += "-changed"
+        count = len(self.calls())
+        self.assertIn("disagree", self.run_script("calibrate", "board", "7", "5", "0.04").stderr)
+        self.assertEqual(len(self.calls()), count)
+
+    def test_missing_invalid_and_duplicate_devices_never_reach_docker(self):
+        self.fixture_devices()
+        right = Path(self.env["RIGHT_CAMERA_DEVICE"])
+        for target in ("/dev/null", str(self.root / "missing"), str(self.root),
+                       str(self.root / "scripts/pi_deploy.sh")):
+            with self.subTest(target=target):
+                right.unlink()
+                right.symlink_to(target)
+                for command in (("camera",), ("capture", "640", "480", "20", "5", "20")):
+                    result = self.run_script(*command)
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.calls())
+        self.env["RIGHT_CAMERA_DEVICE"] = "/dev/video2"
+        self.assertNotEqual(self.run_script("camera").returncode, 0)
+        self.assertFalse(self.calls())
+
+    def test_duplicate_rdev_rejected_even_with_distinct_resolved_paths(self):
+        self.fixture_devices()
+        self.env["MOCK_SAME_RDEV"] = "1"
+        self.assertIn("duplicate device identity", self.run_script("camera").stderr)
+        self.assertFalse(self.calls())
+
+    def test_invalid_serial_mapping_rejected(self):
+        self.fixture_devices()
+        controller = Path(self.env["FLIGHT_CONTROLLER_DEVICE"])
+        controller.unlink()
+        controller.symlink_to(self.root / "scripts/pi_deploy.sh")
+        self.assertNotEqual(self.run_script("telemetry").returncode, 0)
+        controller.unlink()
+        controller.symlink_to("/dev/null")
+        self.assertIn("duplicate device identity", self.run_script("integration").stderr)
+        controller.unlink()
+        self.assertNotEqual(self.run_script("telemetry").returncode, 0)
+        self.assertFalse(self.calls())
+
     def test_arm_build_platform_and_persistent_evidence(self):
         result = self.run_script("build")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -115,7 +235,7 @@ elif a[0] == "build":
         for variable, directory, suffix, target in (
                 ("LEFT_CAMERA_DEVICE", "/dev/v4l/by-id", "left", "/dev/null"),
                 ("RIGHT_CAMERA_DEVICE", "/dev/v4l/by-id", "right", "/dev/zero"),
-                ("FLIGHT_CONTROLLER_DEVICE", "/dev/serial/by-id", "controller", "/dev/null")):
+                ("FLIGHT_CONTROLLER_DEVICE", "/dev/serial/by-path", "usb-0:1.4-controller", "/dev/random")):
             path = Path(directory) / (self.root.name + "-" + suffix)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.symlink_to(target)
@@ -126,9 +246,7 @@ elif a[0] == "build":
         run = next(call for call in self.calls() if call[0] == "run")
         self.assertIn("--init", run)
         self.assertNotIn("--privileged", run)
-        for variable in ("LEFT_CAMERA_DEVICE", "RIGHT_CAMERA_DEVICE", "FLIGHT_CONTROLLER_DEVICE"):
-            device = self.env[variable]
-            self.assertIn(device + ":" + device, run)
+        self.assert_mappings(run, ("LEFT_CAMERA_DEVICE", "RIGHT_CAMERA_DEVICE", "FLIGHT_CONTROLLER_DEVICE"))
         self.assertIn(f"type=bind,src={self.root}/data/calibration,dst=/var/lib/robotics/calibration,readonly", run)
         self.assertEqual(run[-3:], ["bench_launch", "sensor_diagnostics.launch.py", "config:=/var/lib/robotics/config/hardware.yaml"])
         self.assertIn('exec ros2 launch robotics_bringup "$@"', run[-4])
@@ -143,6 +261,39 @@ elif a[0] == "build":
         self.assertIn("exited 6", (report / "cameras.txt").read_text())
         self.assertIn("exited 7", (report / "usb.txt").read_text())
         self.assertTrue((report / "bench_ros_graph.txt").is_file())
+
+
+@unittest.skipUnless(os.environ.get("ROBOTICS_DEVICE_MAPPING_IMAGE"),
+                     "set ROBOTICS_DEVICE_MAPPING_IMAGE to a cached Linux image for real Docker mounts")
+class DockerDeviceMappingTest(unittest.TestCase):
+    def test_colon_names_preserve_device_identity_inside_container(self):
+        # Opt-in Docker integration; only harmless kernel devices are mapped.
+        # Neither a camera nor a controller is opened, and no network is used.
+        aliases = (
+            ("/dev/null", "/dev/v4l/by-path/test-usb-0:1.0-video-index0"),
+            ("/dev/zero", "/dev/v4l/by-path/test-usb-0:1.2-video-index0"),
+            ("/dev/random", "/dev/serial/by-path/test-usb-0:1.4-controller"),
+        )
+        command = ["docker", "run", "--rm", "--network", "none"]
+        for resolved, persistent in aliases:
+            command += ["--device", f"{resolved}:{resolved}:rwm",
+                        "--mount", f"type=bind,src={resolved},dst={persistent}"]
+        command += [os.environ["ROBOTICS_DEVICE_MAPPING_IMAGE"], "python3", "-c", '''
+import os, stat, sys
+identities = []
+for resolved, persistent in zip(sys.argv[1::2], sys.argv[2::2]):
+    original, mapped = os.stat(resolved), os.stat(persistent)
+    assert stat.S_ISCHR(mapped.st_mode), persistent
+    assert mapped.st_rdev == original.st_rdev, persistent
+    assert os.access(persistent, os.R_OK | os.W_OK), persistent
+    identities.append(mapped.st_rdev)
+assert len(set(identities)) == len(identities), identities
+print("persistent container identities verified")
+''']
+        command += [value for pair in aliases for value in pair]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("persistent container identities verified", result.stdout)
 
 
 if __name__ == "__main__":

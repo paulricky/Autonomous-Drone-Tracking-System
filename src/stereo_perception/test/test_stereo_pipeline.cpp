@@ -147,8 +147,8 @@ TEST(StereoCalibration, RoundTripAndRejectsInvalid) {
   auto loaded = StereoCalibration::load(path);
   EXPECT_NEAR(loaded.baseline(), .1, 1e-12);
   EXPECT_EQ(loaded.image_size, cv::Size(320, 240));
-  c.left_camera_id = "/dev/v4l/by-path/left";
-  c.right_camera_id = "/dev/v4l/by-path/right";
+  c.left_camera_id = "/dev/v4l/by-path/platform-usb-0:1.0-video-index0";
+  c.right_camera_id = "/dev/v4l/by-path/platform-usb-0:1.2-video-index0";
   c.save(path);
   loaded = StereoCalibration::load(path);
   EXPECT_EQ(loaded.left_camera_id, c.left_camera_id);

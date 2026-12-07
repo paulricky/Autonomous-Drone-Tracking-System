@@ -10,7 +10,7 @@ from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import AnyLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from robotics_bringup.hardware_config import validate
+from robotics_bringup.hardware_config import validate, validate_device
 
 
 def start(context):
@@ -21,8 +21,11 @@ def start(context):
     if deployment.get('controller_interface') != 'px4_mavros':
         raise ValueError('MSP raw RC is not a verified autonomous flight interface; commission PX4/MAVROS hardware or implement a verified firmware adapter')
     device = deployment['controller_device']
-    if not device.startswith(('/dev/serial/by-id/', '/dev/serial/by-path/')) or not Path(device).exists():
-        raise ValueError('persistent flight-controller serial identity unavailable: '+device)
+    serial_identity = validate_device(device, '/dev/serial')
+    camera_devices = data['uvc_stereo']['ros__parameters']
+    if serial_identity in (validate_device(camera_devices[side+'_device'], '/dev/v4l')
+                           for side in ('left', 'right')):
+        raise ValueError('serial and camera paths refer to the same character device')
     record_path = Path(deployment['commissioning_record'])
     record = json.loads(record_path.read_text())
     required = ('technician', 'date', 'controller_uid', 'firmware_version', 'manual_recovery_test',

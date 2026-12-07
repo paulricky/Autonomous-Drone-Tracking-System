@@ -47,6 +47,29 @@ Run `scripts/pi_deploy.sh update` only after reviewing changes. It rebuilds
 and replaces the diagnostics container; calibration, config, and logs remain
 in `deployment_data/`. The script does not enable hardware output.
 
+In a provisioned development environment with pytest and PyYAML, the deployment
+regressions run without aircraft hardware:
+
+```bash
+python3 -m pytest -q tests/test_pi_deployment.py tests/test_device_identity.py
+# Also exercise real Docker mounts using only null/zero/random character devices:
+ROBOTICS_DEVICE_MAPPING_IMAGE="${ROBOTICS_IMAGE:-robotics-jazzy:local}" python3 -m pytest -q tests/test_pi_deployment.py::DockerDeviceMappingTest
+```
+
+The optional Docker check requires an already built local image and a Linux
+Docker daemon (Docker Desktop also works). It does not validate real camera or
+serial hardware. In a provisioned ROS 2 Jazzy workspace, build the affected
+packages and run the directly related native and launch checks:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+MAKEFLAGS=-j2 colcon build --base-paths src --packages-up-to robotics_bringup --executor sequential --symlink-install
+source install/setup.bash
+python3 -m pytest -q src/robotics_bringup/test src/flight_mission/test/test_msp_inventory_ros.py
+colcon test --base-paths src --packages-select stereo_perception robotics_core --ctest-args -R 'test_(camera_devices|stereo_pipeline|stereo_synchronizer|msp|msp_serial|command_gate)$'
+colcon test-result --verbose
+```
+
 ## Identify and calibrate cameras
 
 1. Run `v4l2-ctl --list-devices`, `ls -l /dev/v4l/by-id`, and
@@ -89,6 +112,87 @@ in `deployment_data/`. The script does not enable hardware output.
    configured initial position is a local VO origin, not a surveyed global
    pose. With paths, calibration, and mounting set, run
    `LEFT_CAMERA_DEVICE=... RIGHT_CAMERA_DEVICE=... scripts/pi_deploy.sh camera`.
+
+Persistent paths containing colons (common in `/dev/v4l/by-path` and
+`/dev/serial/by-path`) are supported. Keep the **original persistent names** in
+the environment, hardware configuration, capture manifest, and calibration YAML;
+do not substitute `/dev/video0`, `/dev/video2`, or a resolved serial node there.
+The deployment script resolves each selected path on the Linux host and supplies
+`--device /dev/videoN:/dev/videoN:rwm` (or the resolved serial node) to Docker.
+It also supplies `--mount type=bind,src=/dev/videoN,dst=ORIGINAL_PERSISTENT_PATH`,
+which accepts colons in the destination. This exposes only the selected nodes
+and preserves the exact persistent names inside the container without
+`--privileged` or mounting the entire host `/dev`.
+
+Host and container validation require accessible read/write character devices.
+Stereo identity comparison uses successful `stat()` results and `st_rdev`
+(major/minor), not filesystem equivalence or resolved path string comparison.
+Different aliases or different device nodes with the same major/minor are
+rejected. Major 81, minors 19 and 21 identify distinct V4L2 nodes at the time of
+the reported observation; they are not permanent assignments or proof that both
+nodes are capture interfaces. Calibration loading still requires the original
+left/right identity strings and matching image dimensions; each RMS must remain
+at most 1 pixel and calibration requires at least eight detected pairs.
+Offline `calibrate` does not map or require connected devices.
+
+From the repository root on the Pi, with propellers removed and propulsion
+unpowered, use this sequence. Enter actual persistent paths and measured settings
+at the prompts; these commands do not assume camera modes or board dimensions:
+
+```bash
+bash scripts/pi_deploy.sh build
+bash scripts/pi_deploy.sh start
+bash scripts/pi_deploy.sh stop
+v4l2-ctl --list-devices
+ls -l /dev/v4l/by-id /dev/v4l/by-path
+read -rp 'Persistent left capture path: ' LEFT_CAMERA_DEVICE
+read -rp 'Persistent right capture path: ' RIGHT_CAMERA_DEVICE
+export LEFT_CAMERA_DEVICE RIGHT_CAMERA_DEVICE
+stat -L -c '%n type=%F major:minor(hex)=%t:%T mode=%A' -- "$LEFT_CAMERA_DEVICE" "$RIGHT_CAMERA_DEVICE"
+v4l2-ctl -d "$LEFT_CAMERA_DEVICE" --all --list-formats-ext
+v4l2-ctl -d "$RIGHT_CAMERA_DEVICE" --all --list-formats-ext
+read -rp 'Width height FPS maximum_receipt_skew_ms pair_count: ' WIDTH HEIGHT FPS DELTA_MS COUNT
+read -rp 'Supported FOURCC (blank for driver default): ' FOURCC
+read -rp 'New capture name (letters/digits/underscore/hyphen): ' CAPTURE_NAME
+bash scripts/pi_deploy.sh capture "$WIDTH" "$HEIGHT" "$FPS" "$DELTA_MS" "$COUNT" "$CAPTURE_NAME" "$FOURCC"
+read -rp 'Inner columns inner rows measured_square_size_m: ' COLS ROWS SQUARE_M
+bash scripts/pi_deploy.sh calibrate "$CAPTURE_NAME" "$COLS" "$ROWS" "$SQUARE_M"
+printf 'Calibration path inside container: /var/lib/robotics/calibration/%s/stereo.yaml\n' "$CAPTURE_NAME"
+```
+
+Inspect the captured images, `manifest.csv`, and `stereo.yaml` under
+`deployment_data/calibration/$CAPTURE_NAME/`. Edit
+`deployment_data/config/hardware.yaml` with those same persistent device names,
+measured capture settings, both calibration paths printed above, and the verified
+mounting transform. Keep all actuator output settings disabled. Then run:
+
+```bash
+bash scripts/pi_deploy.sh camera
+# Ctrl-C ends the camera-only launch before the following read-only integration.
+ls -l /dev/serial/by-id /dev/serial/by-path
+read -rp 'Persistent controller serial path: ' FLIGHT_CONTROLLER_DEVICE
+export FLIGHT_CONTROLLER_DEVICE
+stat -L -c '%n type=%F major:minor(hex)=%t:%T mode=%A' -- "$FLIGHT_CONTROLLER_DEVICE"
+# First configure measured controller identity/baud/protocol in hardware.yaml
+# as described below and in PROPELLER_FREE_BRINGUP.md; keep output disabled.
+bash scripts/pi_deploy.sh integration
+```
+
+During camera/integration launches, another Pi terminal can inspect the preserved
+names without opening the devices:
+
+```bash
+docker exec robotics-bench stat -L -c '%n type=%F major:minor(hex)=%t:%T mode=%A' -- "$LEFT_CAMERA_DEVICE" "$RIGHT_CAMERA_DEVICE"
+```
+
+For the reported devices, hexadecimal `51:13` and `51:15` correspond to decimal
+81:19 and 81:21. Restart the foreground container after USB re-enumeration;
+explicit Docker mappings and bind mounts retain the old device nodes. Do not
+weaken persistent identity validation or calibration gates to work around this.
+Software regression tests and compilation do not verify Pi USB access, actual
+Docker device mounts, camera timing/calibration, serial reconnect, or physical
+flight. Run and record those hardware checks separately using the propeller-free
+procedure and [physical flight requirements](physical_flight.md).
 
 The UVC node acquires each camera on its own thread, maps host monotonic
 receipt time into the ROS clock domain, publishes raw mono images and raw
