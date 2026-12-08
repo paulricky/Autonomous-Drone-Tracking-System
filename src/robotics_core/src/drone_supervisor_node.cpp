@@ -22,6 +22,10 @@ class DroneSupervisor final : public rclcpp::Node {
     auto config = declare_parameter("config_file", std::string{});
     if (config.empty())
       throw std::runtime_error("physical configuration path required");
+    const auto mode = declare_parameter("operating_mode", std::string("autonomous"));
+    if (mode != "autonomous" && mode != "manual_stabilized")
+      throw std::invalid_argument("invalid operating mode");
+    manual_ = mode == "manual_stabilized";
     const bool simulation = declare_parameter("simulation_mode", false);
     shutdown_request_ = create_subscription<std_msgs::msg::Empty>(
         "flight/shutdown_request", 1, [](std_msgs::msg::Empty::SharedPtr) { stop_requested = 1; });
@@ -49,8 +53,10 @@ class DroneSupervisor final : public rclcpp::Node {
       signal(SIGINT, SIG_DFL);
       signal(SIGTERM, SIG_DFL);
       execlp("ros2", "ros2", "launch", "robotics_bringup",
-             simulation ? "cleanflight_sim.launch.py" : "physical_flight.launch.py", arg.c_str(),
-             nullptr);
+             simulation                    ? "cleanflight_sim.launch.py"
+             : mode == "manual_stabilized" ? "manual_stabilized.launch.py"
+                                           : "physical_flight.launch.py",
+             arg.c_str(), nullptr);
       _exit(127);
     }
     timer_ = create_wall_timer(50ms, [this] { tick(); });
@@ -77,7 +83,8 @@ class DroneSupervisor final : public rclcpp::Node {
       safe =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - receipt_).count() < .4 &&
           status_.value("connected", false) && status_.value("identity_verified", false) &&
-          status_.value("ground", false) && status_.contains("armed") && status_["armed"] == false;
+          (manual_ || status_.value("ground", false)) && status_.contains("armed") &&
+          status_["armed"] == false;
     } catch (const std::exception&) {
     }
     if (safe) {
@@ -94,7 +101,7 @@ class DroneSupervisor final : public rclcpp::Node {
   }
   pid_t child_{};
   int exit_code_{1};
-  bool exit_sent_{};
+  bool exit_sent_{}, manual_{};
   robotics::flight::Json status_ = robotics::flight::Json::object();
   std::string last_status_;
   std::chrono::steady_clock::time_point receipt_{};

@@ -32,6 +32,7 @@ struct CleanflightConfig {
   std::vector<double> throttle_us, specific_thrust;  // Measured m/s², at the commissioned voltage.
   control::TrackerConfig hold_gains;
   bool validate(std::string* reason = nullptr) const;
+  bool validate_receiver(std::string* reason = nullptr) const;
 };
 struct FlightObservation {
   Vec3 position{}, velocity{}, rpy{}, angular_velocity{};
@@ -52,7 +53,7 @@ struct CleanflightProfile {
   std::array<double, 9> body_from_controller{};
   double acceleration_variance{}, angular_variance{}, attitude_variance{}, timestamp_uncertainty{},
       sample_latency{};
-  static CleanflightProfile load(const nlohmann::json&);
+  static CleanflightProfile load(const nlohmann::json&, bool manual = false);
 };
 enum class FlightPhase {
   Inhibited,
@@ -76,6 +77,27 @@ struct FlightControlOutput {
   FlightPhase phase{FlightPhase::Inhibited};
   bool ready{}, ground{}, airborne{}, navigation_active{}, emergency{}, safe_to_shutdown{};
   std::string detail;
+};
+
+// Pilot RC source only; stabilization and mixing remain in Cleanflight.
+class ManualReceiverControl {
+ public:
+  explicit ManualReceiverControl(CleanflightConfig);
+  bool pilot(const std::array<double, 4>& roll_pitch_yaw_throttle, double stamp);
+  bool request(const std::string&, double now, const CleanflightFeedback&,
+               std::string* reason = nullptr);
+  FlightControlOutput update(double now, const CleanflightFeedback&);
+  void stop(const std::string& reason = "operator emergency");
+  const std::array<double, 4>& commanded() const {
+    return pilot_;
+  }
+
+ private:
+  CleanflightConfig config_;
+  std::array<double, 4> pilot_{};
+  double stamp_{-1e9}, arm_time_{};
+  bool arm_requested_{}, disarm_requested_{}, was_armed_{}, latched_{};
+  std::string fault_;
 };
 
 // Sole physical actuator policy. Serial acknowledgements never change flight state.

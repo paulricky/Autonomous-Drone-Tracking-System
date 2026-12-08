@@ -41,3 +41,19 @@ def test_angle_and_specific_thrust_fixture_has_coupled_dynamics():
     assert plant.rpy[1] > 0 and plant.position[0] > 0
     assert np.isfinite(plant.specific_force).all()
     assert plant.unsafe_disarms == 0
+
+
+def test_manual_inventory_reuses_firmware_channel_and_aux_configuration():
+    import importlib.util
+    path = Path(__file__).parents[1]/'scripts/capture_cleanflight_profile.py'
+    spec = importlib.util.spec_from_file_location('capture_profile', path)
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    config = module.manual_receiver_configuration(simulated_profile()['expected_packets'])
+    assert config['arm_aux'] == 4 and config['angle_aux'] == 5
+    assert config['arm_on'] == config['angle_on'] == 1900
+    assert config['idle_throttle'] == 1000 and config['arm_off'] == 1000
+    assert 'specific_thrust' not in config and 'ground_height' not in config
+    packets = simulated_profile()['expected_packets'].copy()
+    packets['34'] = '0000203001002030'
+    with pytest.raises(ValueError, match='distinct'):
+        module.manual_receiver_configuration(packets)

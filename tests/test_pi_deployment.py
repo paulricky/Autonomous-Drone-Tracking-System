@@ -17,7 +17,8 @@ class PiDeploymentTest(unittest.TestCase):
         source = Path(__file__).resolve().parents[1]
         for relative in ("scripts/pi_deploy.sh", "scripts/pi_diagnostics.sh", "scripts/run_drone.py",
                          "src/robotics_bringup/config/hardware.yaml",
-                         "src/robotics_bringup/config/physical_flight.yaml"):
+                         "src/robotics_bringup/config/physical_flight.yaml",
+                         "src/robotics_bringup/config/manual_stabilized.yaml"):
             target = self.root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source / relative, target)
@@ -135,6 +136,45 @@ else:
                 self.assert_mappings(run, variables)
                 self.assertNotIn("--privileged", run)
                 self.assertIn(f"type=bind,src={self.root}/data/calibration,dst=/var/lib/robotics/calibration,readonly", run)
+
+    def test_manual_deployment_uses_saved_serial_without_cameras_and_preserves_configuration(self):
+        import yaml
+        self.fixture_devices()
+        config = self.root/'data/config/manual_stabilized.yaml'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        data = yaml.safe_load((self.root/'src/robotics_bringup/config/manual_stabilized.yaml').read_text())
+        data['cleanflight_adapter']['ros__parameters']['serial_device'] = self.env['FLIGHT_CONTROLLER_DEVICE']
+        config.write_text(yaml.safe_dump(data))
+        original = config.read_bytes()
+        self.env.pop('LEFT_CAMERA_DEVICE'); self.env.pop('RIGHT_CAMERA_DEVICE')
+        self.env['ROBOTICS_I2C_DEVICE'] = '/dev/i2c-99999'
+        for _ in range(2):
+            result = self.run_script('manual')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            run = self.calls()[-1]
+            self.assert_mappings(run, ('FLIGHT_CONTROLLER_DEVICE',))
+            self.assertIn('--mode manual_stabilized', ' '.join(run))
+            self.assertNotIn('--privileged', run)
+            self.assertEqual(config.read_bytes(), original)
+
+    def test_manual_initial_configuration_reuses_serial_without_copying_output_authorization(self):
+        import yaml
+        self.fixture_devices()
+        physical = self.root/'data/config/physical_flight.yaml'
+        physical.parent.mkdir(parents=True, exist_ok=True)
+        data = yaml.safe_load((self.root/'src/robotics_bringup/config/physical_flight.yaml').read_text())
+        data['cleanflight_adapter']['ros__parameters'].update(
+            serial_device=self.env['FLIGHT_CONTROLLER_DEVICE'], hardware_output_enabled=True)
+        physical.write_text(yaml.safe_dump(data))
+        self.env.pop('LEFT_CAMERA_DEVICE'); self.env.pop('RIGHT_CAMERA_DEVICE')
+        self.env['ROBOTICS_I2C_DEVICE'] = '/dev/i2c-99999'
+        result = self.run_script('manual')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manual = yaml.safe_load((self.root/'data/config/manual_stabilized.yaml').read_text())
+        adapter = manual['cleanflight_adapter']['ros__parameters']
+        self.assertEqual(adapter['serial_device'], self.env['FLIGHT_CONTROLLER_DEVICE'])
+        self.assertIs(adapter['hardware_output_enabled'], False)
+        self.assertEqual(adapter['operating_mode'], 'manual_stabilized')
 
     def test_single_flight_application_maps_selected_usb_and_existing_i2c_only(self):
         self.fixture_devices()

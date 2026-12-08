@@ -171,6 +171,10 @@ class OperatorApplication:
         self.root.geometry(f'{min(1240, self.root.winfo_screenwidth()-40)}x{min(850, self.root.winfo_screenheight()-80)}')
         self.root.minsize(960, 620)
         self.args, self.connection = args, connection
+        from robotics_tools.control.manual import ManualPilotInput
+        self.manual_input = ManualPilotInput(getattr(args, 'sensitivity', .25), getattr(args, 'throttle_rate', .15))
+        self.release_jobs = {}
+        self.mode = tk.StringVar(value=getattr(args, 'mode', 'autonomous'))
         self.context, self.worker_target = context, worker_target
         self.worker = None
         self.frames, self.output, self.worker_commands = context.Queue(1), context.Queue(1), context.Queue(8)
@@ -210,6 +214,25 @@ class OperatorApplication:
             button = ttk.Button(controls, text=label, command=lambda c=command: self.flight(c))
             button.pack(side='left', padx=2)
             self.control_buttons[command] = button
+        mode_controls = ttk.Frame(self.root)
+        mode_controls.pack(fill='x', padx=8)
+        ttk.Label(mode_controls, text='Operating mode (select before connection):').pack(side='left')
+        selector = ttk.Combobox(mode_controls, textvariable=self.mode, values=('autonomous', 'manual_stabilized'), state='readonly', width=20)
+        selector.pack(side='left')
+        selector.bind('<<ComboboxSelected>>', self.select_mode)
+        ttk.Button(mode_controls, text='Connect flight', command=self.connect_flight).pack(side='left')
+        ttk.Button(mode_controls, text='Disconnect flight (disarmed)', command=self.disconnect_flight).pack(side='left')
+        self.sensitivity = tk.StringVar(value=str(self.manual_input.sensitivity))
+        self.throttle_rate = tk.StringVar(value=str(self.manual_input.throttle_rate))
+        ttk.Label(mode_controls, text='Stick fraction / throttle rate:').pack(side='left')
+        ttk.Entry(mode_controls, textvariable=self.sensitivity, width=5).pack(side='left')
+        ttk.Entry(mode_controls, textvariable=self.throttle_rate, width=5).pack(side='left')
+        ttk.Button(mode_controls, text='Save sensitivity', command=self.save_manual_preferences).pack(side='left')
+        self.manual_status = tk.StringVar(value='')
+        ttk.Label(self.root, textvariable=self.manual_status, wraplength=1200).pack(fill='x', padx=8)
+        self.bindings = tk.StringVar()
+        ttk.Label(self.root, textvariable=self.bindings, wraplength=1200).pack(fill='x', padx=8)
+        self.configure_mode()
         self.notice_label = ttk.Label(self.root, textvariable=self.notice, wraplength=1210)
         self.notice_label.pack(fill='x', padx=8, pady=5)
         self.tabs = ttk.Notebook(self.root)
@@ -237,9 +260,98 @@ class OperatorApplication:
         self.sessions_page()
         self.root.protocol('WM_DELETE_WINDOW', lambda: self.flight('QUIT'))
         self.root.bind('<KeyPress>', self.keyboard)
+        self.root.bind('<KeyRelease>', self.key_release)
+        self.root.bind('<FocusOut>', self.focus_lost)
         self.root.bind('<Configure>', self.resize_monitor)
         self.tabs.bind('<<NotebookTabChanged>>', self.tab_changed)
         self.tick_id = self.root.after(50, self.tick)
+
+    def save_manual_preferences(self):
+        from robotics_tools.control.manual import ManualPilotInput
+        try:
+            validated = ManualPilotInput(float(self.sensitivity.get()), float(self.throttle_rate.get()))
+            if self.connection.enabled:
+                raise ValueError('Save input sensitivity before authorizing the pilot session')
+            path = getattr(self.args, 'manual_preferences', Path.home()/'.config/drone/manual.json')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix('.tmp')
+            temporary.write_text(json.dumps({'sensitivity': validated.sensitivity, 'throttle_rate': validated.throttle_rate}))
+            temporary.replace(path)
+            self.manual_input = validated
+            self.notice.set('Sensitivity saved; throttle and session state are never persisted')
+        except (ValueError, OSError) as error:
+            self.notice.set(str(error))
+
+    def configure_mode(self):
+        manual = self.mode.get() == 'manual_stabilized'
+        from robotics_tools.control.manual import ManualPilotInput
+        self.bindings.set(ManualPilotInput.BINDINGS if manual else 'S session | A arm | T takeoff | Space hold | L land | E emergency | D grounded disarm | Q safe exit')
+        for command in ('TAKEOFF', 'HOLD', 'LAND'):
+            self.control_buttons[command].configure(state='disabled' if manual else 'normal')
+        self.control_buttons['DISARM'].configure(text='D Touchdown / disarm' if manual else 'D Grounded disarm')
+
+    def select_mode(self, _=None):
+        if self.connection.started:
+            self.mode.set(getattr(self.connection, 'mode', 'autonomous'))
+            self.notice.set('Disconnect while disarmed before changing mode; select the same mode on the Pi')
+            return
+        self.manual_input.neutral()
+        self.manual_input.throttle = 0.
+        self.connection.manual_sample = None
+        self.connection.mode = self.mode.get()
+        self.args.mode = self.mode.get()
+        if self.worker:
+            self.worker.terminate()
+            self.worker.join(timeout=1)
+            self.worker = None
+        self.configure_mode()
+
+    def connect_flight(self):
+        if len(self.connection.key) < 32:
+            self.notice.set('Load the owner-only shared operator key in Connection first')
+            return
+        self.connection.started = True
+        self.notice.set('Connecting flight telemetry; S separately authorizes pilot commands')
+
+    def disconnect_flight(self):
+        drone = self.connection.status.get('status', {})
+        if self.connection.started and (time.monotonic()-self.connection.last_reply >= .4 or drone.get('armed') is not False):
+            self.notice.set('Disconnect requires current controller-confirmed disarmed status')
+            return
+        self.manual_input.neutral()
+        self.connection.disconnect()
+        self.notice.set('Flight disconnected; reconnect then S to authorize again')
+
+    def focus_lost(self, _=None):
+        # Defer until Tk has transferred focus; internal button focus is harmless.
+        self.root.after_idle(self.check_focus)
+
+    def check_focus(self):
+        focused = self.root.focus_get()
+        if focused is None or focused.winfo_class() in ('Entry', 'TEntry', 'Text', 'TCombobox', 'Listbox'):
+            self.manual_input.neutral()
+
+    def key_release(self, event):
+        key = event.keysym.lower()
+        if key in self.release_jobs:
+            self.root.after_cancel(self.release_jobs.pop(key))
+        self.release_jobs[key] = self.root.after_idle(lambda: self.finish_release(key))
+
+    def finish_release(self, key):
+        self.release_jobs.pop(key, None)
+        self.manual_input.release(key)
+
+    def toggle_hand(self):
+        if self.mode.get() != 'manual_stabilized':
+            self.notice.set('Manual hand directions require manual_stabilized mode')
+            return
+        if self.manual_input.hand_enabled:
+            self.manual_input.neutral()
+        else:
+            self.start_webcam()
+            self.manual_input.hand_sample(self.latest_sample, time.monotonic())
+            self.manual_input.hand_enabled = self.manual_input.hand is not None
+            self.notice.set('Hand directions enabled; throttle stays on keyboard' if self.manual_input.hand_enabled else 'Show a straight index finger to the webcam, then press H again')
 
     def entry(self, parent, row, label, default, width=55):
         self.ttk.Label(parent, text=label).grid(row=row, column=0, sticky='w', padx=5, pady=2)
@@ -409,6 +521,7 @@ class OperatorApplication:
         actions = self.ttk.Frame(page)
         actions.pack(fill='x')
         self.ttk.Button(actions, text='Start webcam / hand tracking', command=self.start_webcam).pack(side='left')
+        self.ttk.Button(actions, text='H hand control on/off', command=self.toggle_hand).pack(side='left')
         self.ttk.Button(actions, text='Pointing reference…', command=lambda: self.toggle_panel(self.reference_panel)).pack(side='left')
         self.ttk.Button(actions, text='Detailed status…', command=lambda: self.toggle_panel(self.dashboard_details)).pack(side='left')
         self.reference_panel = self.ttk.Frame(page)
@@ -455,7 +568,7 @@ class OperatorApplication:
                 return
             self.worker.join(timeout=0)
         self.worker = self.context.Process(target=self.worker_target,
-            args=(self.frames, self.output, self.args.calibration, self.args.camera, self.worker_commands), daemon=True)
+            args=(self.frames, self.output, self.args.calibration, self.args.camera, self.worker_commands, self.mode.get()), daemon=True)
         self.worker.start()
         self.notice.set('Webcam worker starting. Missing/expired reference inhibits pointing, while reference capture remains accessible.')
 
@@ -770,9 +883,21 @@ class OperatorApplication:
         page = self.pages['Readiness']
         self.readiness_mode = self.tk.StringVar(value='calibration')
         self.ttk.Combobox(page, textvariable=self.readiness_mode, values=MODES, state='readonly').pack(anchor='w')
-        self.ttk.Button(page, text='Evaluate current evidence', command=lambda: self.call('readiness', lambda result: self.show(self.readiness_text, result), mode=self.readiness_mode.get())).pack(anchor='w')
+        self.ttk.Button(page, text='Evaluate current evidence', command=self.evaluate_readiness).pack(anchor='w')
         self.ttk.Label(page, text='Advisory evidence readiness is separate from native real-time authorization. Missing/stale observations are UNVERIFIED; no record clears a safety latch.').pack(fill='x')
         self.readiness_text = self.text(page)
+
+    def evaluate_readiness(self):
+        if self.mode.get() == 'manual_stabilized':
+            current = time.monotonic()-self.connection.last_reply < .4
+            self.show(self.readiness_text, {
+                'mode': 'manual_stabilized', 'controller_status_current': current,
+                'controller': self.connection.status.get('status', {}) if current else 'Connect flight telemetry',
+                'operator_authorized': self.connection.enabled if current else False,
+                'autonomous_requirements': 'not applicable; native receiver/ANGLE/authorization gates are authoritative',
+            })
+        else:
+            self.call('readiness', lambda result: self.show(self.readiness_text, result), mode=self.readiness_mode.get())
 
     def sessions_page(self):
         page = self.pages['Sessions']
@@ -797,15 +922,42 @@ class OperatorApplication:
                 self.close()
                 return
             self.connection.quitting = True
+        if self.mode.get() == 'manual_stabilized' and command == 'DISARM':
+            from tkinter import messagebox
+            self.manual_input.neutral()
+            if self.manual_input.throttle != 0:
+                self.notice.set('Reduce throttle to zero with F before confirming touchdown and disarming')
+                return
+            self.connection.ground_confirmed = messagebox.askyesno('Confirm touchdown', 'Confirm the aircraft has physically landed and is stationary. Disarming in flight is unsafe.')
+            if not self.connection.ground_confirmed:
+                return
+        if self.mode.get() == 'manual_stabilized' and command == 'EMERGENCY':
+            self.manual_input.neutral()
+            self.connection.manual_sample = None
         self.connection.request(command)
         self.notice.set('Requested '+command+'; acknowledgement and observed controller state remain separate')
 
     def keyboard(self, event):
+        key = event.keysym.lower()
+        if key in self.release_jobs:
+            self.root.after_cancel(self.release_jobs.pop(key))
         if event.widget.winfo_class() in ('Entry', 'TEntry', 'Text', 'TCombobox', 'Listbox'):
             return
-        command = {'s': 'ENABLE', 'a': 'ARM', 't': 'TAKEOFF', 'space': 'HOLD', 'l': 'LAND', 'e': 'EMERGENCY', 'd': 'DISARM', 'q': 'QUIT'}.get(event.keysym.lower())
-        if command:
-            self.flight(command)
+        if self.mode.get() == 'manual_stabilized':
+            if self.manual_input.press(key):
+                return 'break'
+            if key == 'space':
+                self.manual_input.neutral()
+                return 'break'
+            if key == 'h':
+                self.toggle_hand()
+                return 'break'
+            commands = {'s': 'ENABLE', 'a': 'ARM', 'd': 'DISARM', 'e': 'EMERGENCY', 'q': 'QUIT'}
+        else:
+            commands = {'s': 'ENABLE', 'a': 'ARM', 't': 'TAKEOFF', 'space': 'HOLD', 'l': 'LAND', 'e': 'EMERGENCY', 'd': 'DISARM', 'q': 'QUIT'}
+        if key in commands:
+            self.flight(commands[key])
+            return 'break'
 
     def tab_changed(self, _):
         self.select_visible_products()
@@ -906,6 +1058,9 @@ class OperatorApplication:
         return value if entry.get('valid') is True and isinstance(value, dict) and not value.get('invalid') else {}
 
     def update_dashboard(self, now, connected, status, drone, snapshot, visible):
+        if getattr(self, 'mode', None) and self.mode.get() == 'manual_stabilized':
+            self.update_manual_dashboard(now, connected, drone, visible)
+            return
         unavailable = 'Unavailable'
         values = {key: unavailable for key in self.telemetry}
         values['Connection'] = ('UDP current' if connected else 'UDP stale/offline') + (' / Pi live' if snapshot else ' / Pi offline')
@@ -999,6 +1154,22 @@ class OperatorApplication:
                     'reference_and_worker_status': self.worker_status, 'resources': snapshot.get('resources', {}),
                     'observations': snapshot.get('observations', {})})
 
+    def update_manual_dashboard(self, now, connected, drone, visible):
+        values = {'Connection': 'UDP current' if connected else 'Offline', 'Mode': 'manual_stabilized',
+                  'Authorization': str(self.connection.enabled if connected else False),
+                  'Armed': str(drone.get('armed', 'Unknown')), 'Actuator output': str(drone.get('hardware_output_enabled', 'Unknown')),
+                  'Battery / UPS': str(drone.get('battery_voltage_v', 'Unavailable')),
+                  'Telemetry age': f'{now-self.connection.last_reply:.2f} s' if connected else 'Stale'}
+        for name, value in self.telemetry.items():
+            value.set(values.get(name, 'Not applicable'))
+        self.health_status.set(f'FC: {drone.get("connected", "unknown")} | identity: {drone.get("identity_verified", "unknown")}\nFirmware: {drone.get("firmware_variant", "unavailable")} {drone.get("firmware", "unavailable")} / {drone.get("controller_board", "unavailable")} API: {drone.get("api", "unavailable")}\nANGLE confirmed: {drone.get("angle_mode", "unknown")} | attitude R/P/Y radians: {drone.get("rpy", "unavailable")}\nFault: {drone.get("blocked_reasons", "No current telemetry")}\nPower/thermal healthy: {drone.get("onboard_healthy", "unavailable")}')
+        self.navigation_status.set(f'Request ACK: {self.connection.last_ack} | RC transmitting: {drone.get("receiver_transmitting", False)} | wire channels: {drone.get("transmitted_channels", "unavailable")} | receiver readback: {drone.get("receiver_channels", "unavailable")} | transport ACK age: {drone.get("last_transport_ack_age_s", "unavailable")} s | adapter {drone.get("last_operation", "")}: {drone.get("operation_accepted", "unknown")} {drone.get("operation_guidance", "")}')
+        self.evidence_status.set('ARM and ANGLE are FC-confirmed above. Transport ACK is packet acceptance. Cameras, localization, maps, IR and autonomous commissioning: not applicable.')
+        self.tracking_status.set(f'Hand enabled: {self.manual_input.hand_enabled} | H toggles. Point screen-right/left to roll, up/down for forward/back pitch. Keyboard directions override hand. Tracking loss disables hand; H re-enables.')
+        self.forward_status.set('Not applicable to manual flight')
+        if visible and self.webcam_frame is not None and now-self.last_frame < .5:
+            self.display(self.webcam, self.webcam_frame, 'webcam', (520, self.monitor_height()))
+
     def update_capture_quality(self, snapshot):
         dataset, quality = snapshot.get('dataset') or {}, snapshot.get('quality') or {}
         for side, name in enumerate(('left', 'right')):
@@ -1048,10 +1219,18 @@ class OperatorApplication:
                 if self.worker_status.get('worker_error'):
                     self.notice.set(self.worker_status['worker_error']+'; '+self.worker_status['guidance'])
             self.connection.sample = sample if sample[1] is not None else None
-            if sample[1] is None and self.connection.enabled:
+            if self.mode.get() != 'manual_stabilized' and sample[1] is None and self.connection.enabled:
                 self.connection.request('HOLD')
         except queue.Empty:
             pass
+        if self.mode.get() == 'manual_stabilized':
+            self.manual_input.hand_sample(self.latest_sample, now)
+            if not self.connection.enabled:
+                self.manual_input.neutral()
+                self.manual_input.throttle = 0.
+            pilot = self.manual_input.update(now)
+            self.connection.manual_sample = (now, pilot)
+            self.manual_status.set(f'Pilot R/P/Y: {pilot[0]:+.2f} / {pilot[1]:+.2f} / {pilot[2]:+.2f} | throttle {pilot[3]:.1%} | hand {self.manual_input.hand_enabled}. Neutral levels attitude; throttle controls takeoff and landing.')
         if now-self.last_frame > .5:
             self.webcam.configure(image='', text='Webcam unavailable / stale; pointing is inhibited')
         for _ in range(16):
@@ -1100,6 +1279,8 @@ class OperatorApplication:
         power = self.observation(snapshot, 'flight/onboard_health')
         power_fault = ' | ONBOARD POWER/THERMAL FAULT' if power.get('healthy') is False else ''
         self.critical.set(f'Flight UDP: {"current" if connected else "DISCONNECTED / STALE"} | authorized: {self.connection.enabled if connected else "UNAVAILABLE"} | observed armed: {drone.get("armed", "UNAVAILABLE")} | mode: {drone.get("mode", "UNAVAILABLE")} | emergency latch: {self.emergency_observed} (observed this session)\nInhibition: {inhibited} | readiness: {drone.get("ready", "UNAVAILABLE")} | localization: {drone.get("localization_valid", "UNAVAILABLE")} | sensors: {drone.get("sensors_available", "UNAVAILABLE")} | {fault}{power_fault}')
+        if self.mode.get() == 'manual_stabilized':
+            self.critical.set(f'Manual stabilized | UDP {"current" if connected else "offline"} | authorized {self.connection.enabled if connected else False} | FC {drone.get("connected", "unknown")} | armed {drone.get("armed", "unknown")} | ANGLE {drone.get("angle_mode", "unknown")} | ready {drone.get("ready", False)}\n{fault or drone.get("detail", "Connect flight telemetry")}{power_fault}')
         title = self.tabs.tab(self.tabs.select(), 'text')
         if now-self.last_dashboard_update >= .1:
             self.update_dashboard(now, connected, status, drone, snapshot, title == 'Flight dashboard')

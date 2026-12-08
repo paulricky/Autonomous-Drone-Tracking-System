@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
@@ -23,6 +24,10 @@ bool SerialControl::open_port() {
   fd_ = ::open(device_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
   if (fd_ < 0)
     return false;
+  if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+    close_port();
+    return false;
+  }
   struct stat info {};
   termios settings{};
   const char* tty = ::ttyname(fd_);
@@ -141,6 +146,10 @@ bool SerialTelemetry::open_port() {
   fd_ = ::open(device_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
   if (fd_ < 0)
     return false;
+  if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+    close_port();
+    return false;
+  }
   termios settings{};
   if (::tcgetattr(fd_, &settings) != 0) {
     close_port();

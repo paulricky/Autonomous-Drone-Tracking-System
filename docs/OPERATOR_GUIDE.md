@@ -1,5 +1,13 @@
 # Operator guide
 
+For camera-free physical keyboard/hand piloting, select **manual_stabilized** on Mac and Pi and
+follow [manual stabilized startup, bindings and bench verification](physical_flight.md#manual-stabilized-flight).
+Use `bash scripts/pi_deploy.sh manual` and
+`python3 scripts/run_hand_control.py --host YOUR_PI_IP --mode manual_stabilized`.
+Manual throttle controls takeoff/landing; neutral directions level attitude. Autonomous readiness,
+pointing calibration, stereo, localization and ground sensing do not apply to that mode.
+
+
 The primary applications are `scripts/run_drone.py` on the Pi and
 `scripts/run_hand_control.py` on the Intel Mac. The Mac window combines connection,
 calibration, diagnostics, commissioning records, readiness, a flight dashboard and

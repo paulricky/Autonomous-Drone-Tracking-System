@@ -144,3 +144,23 @@ TEST(MspSerial, DisconnectBetweenQueriesAllowsPersistentPathReconnect) {
   ::close(replacement);
   ::unlink(path);
 }
+
+TEST(MspSerial, ReceiverAndInventoryCannotCompeteForOneSerialDevice) {
+  const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+  ASSERT_GE(master, 0);
+  ASSERT_EQ(::grantpt(master), 0);
+  ASSERT_EQ(::unlockpt(master), 0);
+  const std::string path = ::ptsname(master);
+  robotics::msp::SerialControl receiver(path, 115200);
+  robotics::msp::SerialControl competing_receiver(path, 115200);
+  robotics::msp::SerialTelemetry inventory(path, 115200);
+  ASSERT_TRUE(receiver.open_port());
+  EXPECT_FALSE(competing_receiver.open_port());
+  EXPECT_FALSE(inventory.open_port());
+  receiver.close_port();
+  EXPECT_TRUE(inventory.open_port());
+  EXPECT_FALSE(competing_receiver.open_port());
+  inventory.close_port();
+  EXPECT_TRUE(competing_receiver.open_port());
+  ::close(master);
+}

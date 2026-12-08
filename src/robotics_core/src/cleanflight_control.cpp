@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
+#include <stdexcept>
 
 namespace robotics::flight {
 namespace nav = navigation;
@@ -20,6 +21,162 @@ bool flying(FlightPhase p) {
 }  // namespace
 double wrap_angle(double a) {
   return std::remainder(a, 2 * 3.14159265358979323846);
+}
+bool CleanflightConfig::validate_receiver(std::string* reason) const {
+  auto fail = [&](const char* text) {
+    if (reason)
+      *reason = text;
+    return false;
+  };
+  if (!positive(feedback_max_age) || feedback_max_age > .25 || !positive(command_max_age) ||
+      command_max_age > .25)
+    return fail("receiver freshness limits must be positive and <= 0.25 seconds");
+  const std::set<int> indices(channel_map.begin(), channel_map.end());
+  if (indices.size() != 8 || *indices.begin() != 0 || *indices.rbegin() != 7)
+    return fail("RX_MAP must be a permutation of eight channels");
+  if (arm_aux < 4 || arm_aux > 7 || angle_aux < 4 || angle_aux > 7 || arm_aux == angle_aux ||
+      arm_on == arm_off || idle_throttle < 900 || idle_throttle > 1100)
+    return fail("distinct ARM/ANGLE AUX channels and low idle throttle required");
+  for (auto value : {arm_on, arm_off, angle_on})
+    if (value < 900 || value > 2100)
+      return fail("AUX values outside receiver bounds");
+  for (auto value : neutral)
+    if (value < 900 || value > 2100)
+      return fail("neutral outside receiver bounds");
+  for (int i = 0; i < 3; ++i)
+    if (neutral[i] < 1400 || neutral[i] > 1600)
+      return fail("directional neutral must be within 1400..1600 microseconds");
+  return true;
+}
+
+ManualReceiverControl::ManualReceiverControl(CleanflightConfig config)
+    : config_(std::move(config)) {
+  std::string reason;
+  if (!config_.validate_receiver(&reason))
+    throw std::invalid_argument(reason);
+}
+bool ManualReceiverControl::pilot(const std::array<double, 4>& input, double stamp) {
+  if (!std::isfinite(stamp) || stamp <= stamp_)
+    return false;
+  for (int i = 0; i < 4; ++i)
+    if (!std::isfinite(input[i]) || input[i] < (i == 3 ? 0. : -1.) || input[i] > 1.)
+      return false;
+  pilot_ = input;
+  stamp_ = stamp;
+  return true;
+}
+void ManualReceiverControl::stop(const std::string& reason) {
+  if (!latched_)
+    fault_ = reason;
+  latched_ = true;
+  arm_requested_ = false;
+}
+bool ManualReceiverControl::request(const std::string& operation, double now,
+                                    const CleanflightFeedback& f, std::string* reason) {
+  auto reject = [&](const char* text) {
+    if (reason)
+      *reason = text;
+    return false;
+  };
+  if (operation == "EMERGENCY") {
+    stop();
+    return true;
+  }
+  if (!f.connected || !fresh(now, f.stamp, config_.feedback_max_age))
+    return reject("controller status stale; wait for current FC feedback");
+  if (!f.identity_verified || !f.settings_verified || f.failsafe)
+    return reject("controller inventory/settings/failsafe not ready");
+  if (!f.pilot_enabled)
+    return reject("operator session lease absent; press S");
+  if (!fresh(now, stamp_, config_.command_max_age))
+    return reject("pilot input expired; restore fresh pilot input before requesting ARM/disarm");
+  if (latched_)
+    return reject("recovery latched; restart only after confirmed FC disarm");
+  if (pilot_[3] != 0)
+    return reject("reduce pilot throttle to zero before ARM/disarm");
+  if (operation == "ARM" && !f.armed && !arm_requested_ && f.angle_mode &&
+      (!was_armed_ || disarm_requested_)) {
+    if (disarm_requested_)
+      was_armed_ = false;
+    arm_requested_ = true;
+    disarm_requested_ = false;
+    arm_time_ = now;
+    return true;
+  }
+  // Explicit authenticated human touchdown confirmation; throttle alone is never ground evidence.
+  if (operation == "DISARM_GROUNDED") {
+    disarm_requested_ = true;
+    arm_requested_ = false;
+    return true;
+  }
+  return reject("ARM requires disarmed FC and ANGLE; repeated/pending transitions are inhibited");
+}
+FlightControlOutput ManualReceiverControl::update(double now, const CleanflightFeedback& f) {
+  FlightControlOutput out;
+  out.detail = "manual: enable session and send fresh pilot commands; throttle zero to arm";
+  const bool healthy = fresh(now, f.stamp, config_.feedback_max_age) && f.connected &&
+                       f.identity_verified && f.settings_verified && (!f.failsafe || !f.armed);
+  const bool live = healthy && f.pilot_enabled && fresh(now, stamp_, config_.command_max_age);
+  if ((arm_requested_ || was_armed_ || f.armed) && !live)
+    stop(!healthy           ? "controller feedback/configuration lost"
+         : !f.pilot_enabled ? "operator lease lost"
+                            : "pilot input expired");
+  if (f.armed && !arm_requested_ && !disarm_requested_)
+    stop("unexpected FC arming; explicit restart required");
+  if (arm_requested_ && !f.armed && (was_armed_ || now - arm_time_ > 2.))
+    stop(was_armed_ ? "unexpected FC disarm" : "FC did not confirm ARM within two seconds");
+  if (f.armed && !f.angle_mode)
+    stop("FC ANGLE mode lost");
+  was_armed_ |= f.armed;
+  if (disarm_requested_ && !f.armed) {
+    was_armed_ = false;
+    disarm_requested_ = false;
+  }
+  out.ready = live && f.angle_mode && !f.failsafe && !latched_;
+  out.phase = f.armed ? FlightPhase::Armed : FlightPhase::Disarmed;
+  out.safe_to_shutdown = healthy && !f.armed;
+  out.emergency = latched_;
+  if (latched_) {
+    out.phase = FlightPhase::Fault;
+    out.detail =
+        fault_ +
+        "; receiver output stopped; native FC failsafe / physical recovery; restart disarmed";
+    return out;
+  }
+  if (!live) {
+    if (!f.connected)
+      out.detail = "controller status stale: check persistent USB path and baud";
+    else if (!f.identity_verified)
+      out.detail =
+          "inventory mismatch or incomplete: compare live firmware, UID and receiver settings";
+    else if (!f.settings_verified)
+      out.detail =
+          "receiver inventory/ACC/attitude unavailable: verify accelerometer and ANGLE setup";
+    else if (f.failsafe)
+      out.detail = "controller failsafe active: recover and restart disarmed";
+    else if (!f.pilot_enabled)
+      out.detail = "operator authorization absent: connect Mac and press S";
+    else
+      out.detail = "pilot input stale: keep the operator application responsive";
+    return out;
+  }
+  auto logical = config_.neutral;
+  for (int i = 0; i < 3; ++i)
+    logical[i] = std::lround(std::clamp(config_.neutral[i] + 500. * pilot_[i], 1000., 2000.));
+  logical[3] =
+      std::lround(config_.idle_throttle +
+                  (2000. - config_.idle_throttle) * ((f.armed && arm_requested_) ? pilot_[3] : 0.));
+  logical[config_.arm_aux] = arm_requested_ ? config_.arm_on : config_.arm_off;
+  logical[config_.angle_aux] = config_.angle_on;
+  std::array<std::uint16_t, 8> wire{};
+  for (int i = 0; i < 8; ++i)
+    wire[config_.channel_map[i]] = logical[i];
+  out.channels = wire;
+  out.detail = f.armed ? "manual ANGLE: pilot controls throttle; neutral is leveling only"
+                       : "manual receiver active; zero throttle and ANGLE required for ARM";
+  if (arm_requested_ && !f.armed)
+    out.phase = FlightPhase::Arming;
+  return out;
 }
 bool CleanflightConfig::validate(std::string* reason) const {
   auto fail = [&](const char* text) {

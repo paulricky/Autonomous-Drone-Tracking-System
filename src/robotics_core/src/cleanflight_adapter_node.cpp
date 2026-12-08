@@ -33,6 +33,10 @@ namespace nav = robotics::navigation;
 class CleanflightAdapter final : public rclcpp::Node {
  public:
   CleanflightAdapter() : Node("cleanflight_adapter") {
+    const auto operating_mode = declare_parameter("operating_mode", std::string("autonomous"));
+    if (operating_mode != "autonomous" && operating_mode != "manual_stabilized")
+      throw std::invalid_argument("select autonomous or manual_stabilized");
+    manual_ = operating_mode == "manual_stabilized";
     const auto profile_path = declare_parameter("commissioning_file", std::string{});
     const auto device = declare_parameter("serial_device", std::string{});
     const int baud = declare_parameter("baud_rate", 115200);
@@ -40,8 +44,8 @@ class CleanflightAdapter final : public rclcpp::Node {
     simulation_ = declare_parameter("simulation_mode", false);
     ground_source_ = declare_parameter("ground_source", "range");
     ground_max_variance_ = declare_parameter("ground_max_variance_m2", .01);
-    if ((ground_source_ != "range" && ground_source_ != "stereo") ||
-        !std::isfinite(ground_max_variance_) || ground_max_variance_ <= 0)
+    if (!manual_ && ((ground_source_ != "range" && ground_source_ != "stereo") ||
+                     !std::isfinite(ground_max_variance_) || ground_max_variance_ <= 0))
       throw std::invalid_argument(
           "select a supported ground source and positive uncertainty limit");
     std::ifstream file(profile_path);
@@ -49,7 +53,7 @@ class CleanflightAdapter final : public rclcpp::Node {
       throw std::invalid_argument("measured Cleanflight commissioning file required");
     flight::Json data;
     file >> data;
-    profile_ = flight::CleanflightProfile::load(data);
+    profile_ = flight::CleanflightProfile::load(data, manual_);
     if (profile_.simulated != simulation_ || (profile_.simulated && output_enabled_))
       throw std::invalid_argument("simulated evidence cannot authorize physical actuator output");
     const std::filesystem::path path(device);
@@ -65,7 +69,10 @@ class CleanflightAdapter final : public rclcpp::Node {
     } else if ((parent != "/dev/serial/by-path" && parent != "/dev/serial/by-id") ||
                device.find("UNCONFIGURED") != std::string::npos)
       throw std::invalid_argument("persistent serial identity required");
-    control_ = std::make_unique<flight::CleanflightControl>(profile_.control);
+    if (manual_)
+      manual_control_ = std::make_unique<flight::ManualReceiverControl>(profile_.control);
+    else
+      control_ = std::make_unique<flight::CleanflightControl>(profile_.control);
     link_ = std::make_unique<msp::SerialControl>(device, baud, simulation_);
     for (const auto& entry : profile_.expected_packets)
       queries_.push_back({entry.first, 2.0, 0});
@@ -75,93 +82,111 @@ class CleanflightAdapter final : public rclcpp::Node {
                                                                       {msp::kRc, .05},
                                                                       {msp::kAnalog, .1}})
       queries_.push_back({static_cast<std::uint8_t>(command), period, 0});
+    if (manual_)
+      queries_.erase(std::remove_if(queries_.begin(), queries_.end(),
+                                    [](const Query& q) { return q.command == msp::kRawImu; }),
+                     queries_.end());
     status_ = create_publisher<std_msgs::msg::String>("flight/status", 10);
     active_ = create_publisher<std_msgs::msg::Bool>("flight/navigation_active",
                                                     rclcpp::QoS(1).transient_local().reliable());
     imu_ =
         create_publisher<sensor_msgs::msg::Imu>("flight/imu", rclcpp::SensorDataQoS().keep_last(4));
     operations_ = create_subscription<std_msgs::msg::String>(
-        "flight/operator_request", 1, [this](std_msgs::msg::String::SharedPtr m) {
-          control_->request(m->data, steady(), observation_, feedback_);
-        });
+        "flight/operator_request", 1,
+        [this](std_msgs::msg::String::SharedPtr m) { request(m->data); });
     emergency_ = create_subscription<std_msgs::msg::Empty>(
-        "flight/emergency_request", 1, [this](std_msgs::msg::Empty::SharedPtr) {
-          control_->request("EMERGENCY", steady(), observation_, feedback_);
-        });
+        "flight/emergency_request", 1,
+        [this](std_msgs::msg::Empty::SharedPtr) { request("EMERGENCY"); });
     authorization_ = create_subscription<std_msgs::msg::Bool>(
         "mission/operator_authorized", 1, [this](std_msgs::msg::Bool::SharedPtr m) {
           authorization_live_ = m->data;
           authorization_time_ = steady();
-          control_->authorize(m->data, authorization_time_);
+          if (control_)
+            control_->authorize(m->data, authorization_time_);
         });
-    odometry_ = create_subscription<nav_msgs::msg::Odometry>(
-        "flight/odometry", rclcpp::SensorDataQoS().keep_last(2),
-        [this](nav_msgs::msg::Odometry::SharedPtr m) { observe(*m); });
-    if (ground_source_ == "range")
-      range_ = create_subscription<sensor_msgs::msg::Range>(
-          "flight/range", rclcpp::SensorDataQoS().keep_last(2),
-          [this](sensor_msgs::msg::Range::SharedPtr m) {
-            const double age = now().seconds() - rclcpp::Time(m->header.stamp).seconds();
-            if (m->header.frame_id != "range_down" || age < 0 ||
-                age > profile_.control.state_max_age || !std::isfinite(m->range) ||
-                m->range < m->min_range || m->range > m->max_range)
-              return;
-            observation_.range = m->range;
-            observation_.range_stamp = steady() - age;
-            observation_.range_valid = true;
-          });
-    if (ground_source_ == "stereo")
-      ground_ = create_subscription<flight_interfaces::msg::GroundObservation>(
-          "perception/ground", rclcpp::SensorDataQoS().keep_last(2),
-          [this](flight_interfaces::msg::GroundObservation::SharedPtr m) {
-            const double age = now().seconds() - rclcpp::Time(m->header.stamp).seconds();
-            observation_.range_valid =
-                m->valid && m->attitude_valid && m->mounting_verified &&
-                m->header.frame_id == "base_link" && std::isfinite(age) && age >= 0 &&
-                age <= profile_.control.state_max_age && std::isfinite(m->vertical_distance_m) &&
-                m->vertical_distance_m > .02 && m->vertical_distance_m <= 4 &&
-                std::isfinite(m->variance_m2) && m->variance_m2 > 0 &&
-                m->variance_m2 <= ground_max_variance_ && std::isfinite(m->inlier_fraction) &&
-                m->inlier_fraction >= .6 && m->inlier_fraction <= 1 && m->samples >= 60;
-            if (observation_.range_valid) {
-              observation_.range = m->vertical_distance_m;
-              observation_.range_stamp = steady() - age;
+    if (manual_) {
+      pilot_ = create_subscription<std_msgs::msg::String>(
+          "flight/manual_pilot", 1, [this](std_msgs::msg::String::SharedPtr message) {
+            try {
+              const auto j = flight::Json::parse(message->data);
+              const double age = now().seconds() - j.at("stamp").get<double>();
+              if (!std::isfinite(age) || age < 0 || age > profile_.control.command_max_age ||
+                  !authorization_live_ || steady() - authorization_time_ > .6)
+                return;
+              manual_control_->pilot(j.at("pilot").get<std::array<double, 4>>(), steady() - age);
+            } catch (const std::exception&) {
             }
           });
-    acceleration_ = create_subscription<flight_interfaces::msg::ControlCommand>(
-        "control/acceleration", rclcpp::QoS(1).best_effort(),
-        [this](flight_interfaces::msg::ControlCommand::SharedPtr m) {
-          const double wall = now().seconds(), t = steady(),
-                       stamp = rclcpp::Time(m->header.stamp).seconds();
-          robotics::control::CommandSample sample{
-              stamp,
-              m->trajectory_id,
-              {m->acceleration.x, m->acceleration.y, m->acceleration.z},
-              m->braking,
-              m->header.frame_id};
-          if (!gate_.check_common(sample, wall).empty() || !m->heading_valid ||
-              !std::isfinite(m->heading))
-            return;
-          if (control_->motion(sample.acceleration, m->heading, t - (wall - stamp), m->braking))
-            gate_.commit(sample);
-        });
-    clearance_ = create_subscription<std_msgs::msg::String>(
-        "flight/clearance", 1, [this](std_msgs::msg::String::SharedPtr m) {
-          try {
-            const auto j = flight::Json::parse(m->data);
-            const double age = now().seconds() - j.at("stamp").get<double>();
-            if (age < 0 || age > profile_.control.state_max_age)
+    } else {
+      odometry_ = create_subscription<nav_msgs::msg::Odometry>(
+          "flight/odometry", rclcpp::SensorDataQoS().keep_last(2),
+          [this](nav_msgs::msg::Odometry::SharedPtr m) { observe(*m); });
+      if (ground_source_ == "range")
+        range_ = create_subscription<sensor_msgs::msg::Range>(
+            "flight/range", rclcpp::SensorDataQoS().keep_last(2),
+            [this](sensor_msgs::msg::Range::SharedPtr m) {
+              const double age = now().seconds() - rclcpp::Time(m->header.stamp).seconds();
+              if (m->header.frame_id != "range_down" || age < 0 ||
+                  age > profile_.control.state_max_age || !std::isfinite(m->range) ||
+                  m->range < m->min_range || m->range > m->max_range)
+                return;
+              observation_.range = m->range;
+              observation_.range_stamp = steady() - age;
+              observation_.range_valid = true;
+            });
+      if (ground_source_ == "stereo")
+        ground_ = create_subscription<flight_interfaces::msg::GroundObservation>(
+            "perception/ground", rclcpp::SensorDataQoS().keep_last(2),
+            [this](flight_interfaces::msg::GroundObservation::SharedPtr m) {
+              const double age = now().seconds() - rclcpp::Time(m->header.stamp).seconds();
+              observation_.range_valid =
+                  m->valid && m->attitude_valid && m->mounting_verified &&
+                  m->header.frame_id == "base_link" && std::isfinite(age) && age >= 0 &&
+                  age <= profile_.control.state_max_age && std::isfinite(m->vertical_distance_m) &&
+                  m->vertical_distance_m > .02 && m->vertical_distance_m <= 4 &&
+                  std::isfinite(m->variance_m2) && m->variance_m2 > 0 &&
+                  m->variance_m2 <= ground_max_variance_ && std::isfinite(m->inlier_fraction) &&
+                  m->inlier_fraction >= .6 && m->inlier_fraction <= 1 && m->samples >= 60;
+              if (observation_.range_valid) {
+                observation_.range = m->vertical_distance_m;
+                observation_.range_stamp = steady() - age;
+              }
+            });
+      acceleration_ = create_subscription<flight_interfaces::msg::ControlCommand>(
+          "control/acceleration", rclcpp::QoS(1).best_effort(),
+          [this](flight_interfaces::msg::ControlCommand::SharedPtr m) {
+            const double wall = now().seconds(), t = steady(),
+                         stamp = rclcpp::Time(m->header.stamp).seconds();
+            robotics::control::CommandSample sample{
+                stamp,
+                m->trajectory_id,
+                {m->acceleration.x, m->acceleration.y, m->acceleration.z},
+                m->braking,
+                m->header.frame_id};
+            if (!gate_.check_common(sample, wall).empty() || !m->heading_valid ||
+                !std::isfinite(m->heading))
               return;
-            control_->clearance(j.at("takeoff").get<bool>(), j.at("landing").get<bool>(),
-                                j.at("rotation").get<bool>(), steady() - age);
-          } catch (const std::exception&) {
-          }
-        });
-    navigation_status_ = create_subscription<std_msgs::msg::String>(
-        "mission/status", 10, [this](std_msgs::msg::String::SharedPtr m) {
-          if (m->data.rfind("failed:", 0) == 0 && feedback_.armed)
-            control_->request("EMERGENCY", steady(), observation_, feedback_);
-        });
+            if (control_->motion(sample.acceleration, m->heading, t - (wall - stamp), m->braking))
+              gate_.commit(sample);
+          });
+      clearance_ = create_subscription<std_msgs::msg::String>(
+          "flight/clearance", 1, [this](std_msgs::msg::String::SharedPtr m) {
+            try {
+              const auto j = flight::Json::parse(m->data);
+              const double age = now().seconds() - j.at("stamp").get<double>();
+              if (age < 0 || age > profile_.control.state_max_age)
+                return;
+              control_->clearance(j.at("takeoff").get<bool>(), j.at("landing").get<bool>(),
+                                  j.at("rotation").get<bool>(), steady() - age);
+            } catch (const std::exception&) {
+            }
+          });
+      navigation_status_ = create_subscription<std_msgs::msg::String>(
+          "mission/status", 10, [this](std_msgs::msg::String::SharedPtr m) {
+            if (m->data.rfind("failed:", 0) == 0 && feedback_.armed)
+              request("EMERGENCY");
+          });
+    }
     onboard_health_ = create_subscription<std_msgs::msg::String>(
         "flight/onboard_health", 1, [this](std_msgs::msg::String::SharedPtr m) {
           try {
@@ -181,6 +206,12 @@ class CleanflightAdapter final : public rclcpp::Node {
   }
 
  private:
+  void request(const std::string& operation) {
+    last_operation_ = operation;
+    operation_accepted_ =
+        manual_ ? manual_control_->request(operation, steady(), feedback_, &operation_detail_)
+                : control_->request(operation, steady(), observation_, feedback_);
+  }
   struct Query {
     std::uint8_t command;
     double period, next;
@@ -250,13 +281,19 @@ class CleanflightAdapter final : public rclcpp::Node {
       feedback_.angle_mode = mode(1);
       feedback_.failsafe = mode(27);
       arming_disable_flags_ = status->arming_disable_flags;
+      accelerometer_present_ = status->sensor_flags & 1;
     }
     if (auto attitude = msp::decode_attitude(p)) {
       attitude_ = *attitude;
       attitude_time_ = t;
     }
-    if (auto imu = msp::decode_raw_imu(p))
-      publish_imu(*imu, t);
+    if (!manual_)
+      if (auto imu = msp::decode_raw_imu(p))
+        publish_imu(*imu, t);
+    if (auto rc = msp::decode_rc(p)) {
+      receiver_channels_ = *rc;
+      receiver_time_ = t;
+    }
     if (auto analog = msp::decode_analog(p)) {
       observation_.battery_voltage = analog->battery_raw * .1;
       battery_time_ = t;
@@ -354,20 +391,30 @@ class CleanflightAdapter final : public rclcpp::Node {
     feedback_.identity_verified =
         verified_.size() == profile_.expected_packets.size() && !configuration_fault_;
     feedback_.settings_verified = feedback_.identity_verified;
-    feedback_.settings_verified &= power_healthy_ && t - power_stamp_ < .5;
+    if (!manual_)
+      feedback_.settings_verified &= power_healthy_ && t - power_stamp_ < .5;
+    else
+      feedback_.settings_verified &=
+          accelerometer_present_ && t - attitude_time_ <= profile_.control.feedback_max_age;
     for (const auto& v : verified_)
       feedback_.settings_verified &= t - v.second < 5.;
     feedback_.independent_recovery_verified = feedback_.identity_verified;
     // This is the authenticated session lease, NOT fictitious independent RC readback.
     feedback_.pilot_enabled = authorization_live_ && t - authorization_time_ < .6;
-    if (t - authorization_time_ > .6)
+    if (control_ && t - authorization_time_ > .6)
       control_->authorize(false, authorization_time_);
-    auto result = control_->update(t, observation_, feedback_);
+    auto result = manual_ ? manual_control_->update(t, feedback_)
+                          : control_->update(t, observation_, feedback_);
     if (t - last_write_ >= .02) {
       last_write_ = t;
-      if (result.channels && (output_enabled_ || simulation_) && feedback_.settings_verified)
+      if (result.channels && (output_enabled_ || simulation_) && feedback_.settings_verified) {
         if (!link_->write_channels(*result.channels))
-          control_->request("EMERGENCY", t, observation_, feedback_);
+          request("EMERGENCY");
+        else {
+          transmit_time_ = t;
+          last_channels_ = *result.channels;
+        }
+      }
     }
     if (t - last_status_ < .05)
       return;
@@ -432,10 +479,63 @@ class CleanflightAdapter final : public rclcpp::Node {
         {"range_age_s", t - observation_.range_stamp},
         {"last_transport_ack_age_s", ack_time_ > 0 ? t - ack_time_ : -1},
         {"blocked_reasons", result.ready ? "" : result.detail}};
+    if (manual_) {
+      report["operating_mode"] = "manual_stabilized";
+      report["mode"] = "manual_stabilized";
+      report["angle_mode"] = feedback_.angle_mode;
+      report["ground"] = nullptr;
+      report["airborne"] = nullptr;
+      report["ground_source"] = "operator touchdown confirmation only";
+      report["takeoff_allowed"] = false;
+      report["localization_valid"] = nullptr;
+      report["sensors_available"] = accelerometer_present_;
+      report["position"] = nullptr;
+      report["velocity"] = nullptr;
+      report["rpy"] = t - attitude_time_ <= profile_.control.feedback_max_age
+                          ? flight::Json(attitude_.radians)
+                          : flight::Json(nullptr);
+      report["last_operation"] = last_operation_;
+      report["operation_accepted"] = operation_accepted_;
+      report["operation_guidance"] =
+          operation_accepted_ ? "await FC STATUS confirmation" : operation_detail_;
+      report["receiver_channels"] = t - receiver_time_ <= profile_.control.feedback_max_age
+                                        ? flight::Json(receiver_channels_)
+                                        : flight::Json(nullptr);
+      report["commanded_pilot"] = manual_control_->commanded();
+      report["transmitted_channels"] =
+          transmit_time_ > 0 ? flight::Json(last_channels_) : flight::Json(nullptr);
+      report["receiver_transmitting"] = result.channels.has_value() && t - transmit_time_ < .1;
+      report["last_receiver_write_age_s"] =
+          transmit_time_ > 0 ? flight::Json(t - transmit_time_) : flight::Json(nullptr);
+      const bool identity_current = feedback_.connected && feedback_.identity_verified;
+      report["firmware"] =
+          identity_current ? flight::Json(profile_.expected_packets.at(3)) : flight::Json(nullptr);
+      report["api"] =
+          identity_current ? flight::Json(profile_.expected_packets.at(1)) : flight::Json(nullptr);
+      report["firmware_variant"] = identity_current ? flight::Json("CLFL") : flight::Json(nullptr);
+      report["controller_board"] = identity_current ? flight::Json("SRF3") : flight::Json(nullptr);
+      report["onboard_health_current"] = t - power_stamp_ < .5;
+      report["onboard_healthy"] =
+          t - power_stamp_ < .5 ? flight::Json(power_healthy_) : flight::Json(nullptr);
+      report["autonomous_requirements"] = "not applicable";
+      if (!output_enabled_ && !simulation_) {
+        report["blocked_reasons"] =
+            "read-only controller connection: explicitly enable hardware_output_enabled for "
+            "authorized propeller-free verification";
+      }
+    }
     std_msgs::msg::String m;
     m.data = report.dump();
     status_->publish(m);
   }
+  bool manual_{}, accelerometer_present_{}, operation_accepted_{};
+  std::string last_operation_, operation_detail_;
+  std::vector<std::uint16_t> receiver_channels_;
+  double receiver_time_{-1e9};
+  std::unique_ptr<flight::ManualReceiverControl> manual_control_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr pilot_;
+  double transmit_time_{};
+  std::array<std::uint16_t, 8> last_channels_{};
   flight::CleanflightProfile profile_;
   std::unique_ptr<flight::CleanflightControl> control_;
   std::unique_ptr<msp::SerialControl> link_;

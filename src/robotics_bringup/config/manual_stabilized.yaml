@@ -1,0 +1,24 @@
+# Persistent receiver configuration; no session or arming state is saved.
+cleanflight_adapter:
+  ros__parameters:
+    serial_device: /dev/serial/by-path/CONTROLLER_UNCONFIGURED
+    baud_rate: 115200
+    commissioning_file: /var/lib/robotics/config/cleanflight_commissioning.json
+    operating_mode: manual_stabilized
+    hardware_output_enabled: false
+    simulation_mode: false
+operator_receiver:
+  ros__parameters:
+    operating_mode: manual_stabilized
+    key_file: /var/lib/robotics/config/operator.key
+    bind_address: 0.0.0.0
+    port: 7447
+    reference_frame_id: body
+    require_pointing_uncertainty: false
+onboard_health:
+  ros__parameters:
+    simulation_mode: false
+    x1200_i2c_device: /dev/i2c-1
+    minimum_ups_voltage_v: 0.0
+    ups_voltage_v_per_count: 0.0
+    maximum_cpu_temperature_c: 80.0

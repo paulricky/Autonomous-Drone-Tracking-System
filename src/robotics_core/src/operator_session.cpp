@@ -51,8 +51,9 @@ std::string encode_operator_packet(const std::string& key, const Json& message) 
   auto payload = message.dump(-1, ' ', true);
   return authenticate(key, payload) + "\n" + payload;
 }
-OperatorSession::OperatorSession(std::string frame) : frame_(std::move(frame)) {
-  if (frame_.empty() || frame_ == "UNCONFIGURED")
+OperatorSession::OperatorSession(std::string frame, bool manual)
+    : frame_(std::move(frame)), manual_(manual) {
+  if (!manual_ && (frame_.empty() || frame_ == "UNCONFIGURED"))
     throw std::invalid_argument("measured pointing reference required");
 }
 bool OperatorSession::flag(const char* key) const {
@@ -65,8 +66,12 @@ bool OperatorSession::fresh(double now) const {
 void OperatorSession::observe(const Json& feedback, double now) {
   if (!feedback.is_object() || !std::isfinite(now))
     return;
+  if (manual_ != (feedback.value("operating_mode", std::string{}) == "manual_stabilized"))
+    return;
   feedback_ = feedback;
   feedback_time_ = now;
+  if (manual_)
+    return;
   if (landing_state_ == "idle" || landing_state_ == "landing_failed")
     return;
   if (!flag("connected") || !flag("identity_verified")) {
@@ -112,6 +117,62 @@ OperatorDecision OperatorSession::inhibit(const std::string& operation) {
 OperatorDecision OperatorSession::handle(const Json& m, double now) {
   packet_time_ = now;
   auto command = m.value("command", std::string{});
+  if (!manual_ && command != "EMERGENCY" &&
+      m.value("mode", std::string("autonomous")) != "autonomous")
+    return {"REJECTED: select autonomous on Mac and Pi", {}, std::nullopt};
+  if (manual_) {
+    if (command == "EMERGENCY")
+      return inhibit("EMERGENCY");
+    if (command == "RELEASE" && fresh(now) && feedback_.contains("armed") && !flag("armed")) {
+      enabled_ = false;
+      return {"session released; motors unchanged", {}, std::nullopt};
+    }
+    if (m.value("mode", std::string{}) != "manual_stabilized")
+      return {"REJECTED: select manual_stabilized on Mac and Pi", {}, std::nullopt};
+    if (command == "QUIT") {
+      if (fresh(now) && flag("identity_verified") && feedback_.contains("armed") &&
+          !flag("armed")) {
+        quit_ = true;
+        enabled_ = false;
+        return {"disarmed controller confirmed; safe to close", {}, std::nullopt};
+      }
+      return {"REJECTED: land manually and confirm disarmed before exit", {}, std::nullopt};
+    }
+    if (command == "ENABLE") {
+      if (latched_ || quit_ || !fresh(now) || !flag("identity_verified") || flag("armed"))
+        return {"REJECTED: current disarmed controller required; emergency requires ground restart",
+                {},
+                std::nullopt};
+      enabled_ = true;
+      return {"operator enabled; motors unchanged", {}, std::nullopt};
+    }
+    if (command == "HEARTBEAT")
+      return {"heartbeat", {}, std::nullopt};
+    if (!enabled_ || latched_ || !fresh(now) || !flag("identity_verified"))
+      return {"REJECTED: enable authorized manual session with S", {}, std::nullopt};
+    if (command == "PILOT") {
+      if (m.value("mode", std::string{}) != "manual_stabilized" || !m.contains("pilot") ||
+          !m["pilot"].is_array() || m["pilot"].size() != 4)
+        return {"REJECTED: manual pilot packet required", {}, std::nullopt};
+      std::array<double, 4> values{};
+      for (int i = 0; i < 4; ++i) {
+        if (!m["pilot"][i].is_number())
+          return {"REJECTED: numeric pilot axes required", {}, std::nullopt};
+        values[i] = m["pilot"][i].get<double>();
+        if (!std::isfinite(values[i]) || values[i] < (i == 3 ? 0. : -1.) || values[i] > 1.)
+          return {"REJECTED: pilot axes outside bounds", {}, std::nullopt};
+      }
+      return {"pilot accepted; transmission and FC status separate", {}, std::nullopt, values};
+    }
+    if (command == "ARM" && flag("ready") && !flag("armed"))
+      return {"arm requested; awaiting controller feedback", "ARM", std::nullopt};
+    if (command == "DISARM" && m.value("ground_confirmed", false))
+      return {"disarm requested with operator touchdown confirmation", "DISARM_GROUNDED",
+              std::nullopt};
+    return {"REJECTED: manual mode requires zero throttle ARM or confirmed touchdown DISARM",
+            {},
+            std::nullopt};
+  }
   if (command == "EMERGENCY" || command == "LAND" || command == "HOLD") {
     if (!latched_ && (command == "LAND" || command == "EMERGENCY"))
       landing_start_ = now;
@@ -189,6 +250,8 @@ OperatorDecision OperatorSession::tick(double now) {
     landing_start_ = now;
     return inhibit("EMERGENCY");
   }
+  if (manual_)
+    return {};
   if (latched_ && landing_state_ != "disarmed" && landing_state_ != "landing_failed") {
     if ((!fresh(now) && now - landing_start_ > 3) || now - landing_start_ > 90) {
       landing_state_ = "landing_failed";
@@ -203,11 +266,11 @@ OperatorDecision OperatorSession::tick(double now) {
   return {};
 }
 bool OperatorSession::navigation_permitted(double now) const {
-  return enabled_ && !latched_ && fresh(now) && flag("ready") && flag("airborne") &&
+  return !manual_ && enabled_ && !latched_ && fresh(now) && flag("ready") && flag("airborne") &&
          now - direction_time_ < .3;
 }
 Json OperatorSession::response(double now) const {
-  bool safe = fresh(now) && flag("identity_verified") && flag("ground") &&
+  bool safe = fresh(now) && flag("identity_verified") && (manual_ || flag("ground")) &&
               feedback_.contains("armed") && feedback_["armed"] == false;
   return {{"status", fresh(now) ? feedback_
                                 : Json{{"ready", false}, {"detail", "controller feedback stale"}}},

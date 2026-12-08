@@ -8,7 +8,7 @@
 #include "robotics_core/msp_serial.hpp"
 
 namespace robotics::flight {
-CleanflightProfile CleanflightProfile::load(const nlohmann::json& record) {
+CleanflightProfile CleanflightProfile::load(const nlohmann::json& record, bool manual) {
   if (record.at("schema") != 1 || record.at("firmware_family") != "Cleanflight" ||
       record.at("controller_board") != "SPRACINGF3_ACRO")
     throw std::invalid_argument("unsupported Cleanflight commissioning schema/board");
@@ -17,43 +17,54 @@ CleanflightProfile CleanflightProfile::load(const nlohmann::json& record) {
         "aux_arm_test", "ground_detector_test", "serial_loss_failsafe_test",
         "process_loss_failsafe_test", "independent_recovery_test", "thrust_and_voltage_test",
         "imu_axis_scale_bias_test", "timing_test", "takeoff_landing_clearance_test"}) {
-    if (!record.at("evidence").at(key).is_string() ||
+    if (manual &&
+        (std::string(key) == "ground_detector_test" ||
+         std::string(key) == "thrust_and_voltage_test" ||
+         std::string(key) == "imu_axis_scale_bias_test" || std::string(key) == "timing_test" ||
+         std::string(key) == "takeoff_landing_clearance_test"))
+      continue;
+    if (!record.at("evidence").contains(key) || !record.at("evidence").at(key).is_string() ||
         record.at("evidence").at(key).get<std::string>().size() < 8)
       throw std::invalid_argument(std::string("commissioning evidence missing: ") + key);
   }
   CleanflightProfile p;
   p.simulated = record.at("simulated").get<bool>();
   const auto& j = record.at("control");
+  if (!manual) {
 #define LOAD(name) p.control.name = j.at(#name).get<double>()
-  LOAD(max_tilt);
-  LOAD(max_yaw_rate);
-  LOAD(yaw_gain);
-  LOAD(yaw_damping);
-  LOAD(roll_us_per_rad);
-  LOAD(pitch_us_per_rad);
-  LOAD(yaw_us_per_rad_s);
-  LOAD(roll_sign);
-  LOAD(pitch_sign);
-  LOAD(yaw_sign);
-  LOAD(state_max_age);
-  LOAD(feedback_max_age);
-  LOAD(command_max_age);
-  LOAD(max_position_variance);
-  LOAD(takeoff_height);
-  LOAD(vertical_speed);
-  LOAD(landing_speed);
-  LOAD(ground_height);
-  LOAD(ground_tolerance);
-  LOAD(ground_speed);
-  LOAD(ground_dwell);
-  LOAD(operation_timeout);
-  LOAD(max_acceleration);
-  LOAD(max_jerk);
-  LOAD(battery_min);
-  LOAD(battery_max);
-  LOAD(max_attitude_variance);
-  LOAD(ground_angular_speed);
+    LOAD(max_tilt);
+    LOAD(max_yaw_rate);
+    LOAD(yaw_gain);
+    LOAD(yaw_damping);
+    LOAD(roll_us_per_rad);
+    LOAD(pitch_us_per_rad);
+    LOAD(yaw_us_per_rad_s);
+    LOAD(roll_sign);
+    LOAD(pitch_sign);
+    LOAD(yaw_sign);
+    LOAD(state_max_age);
+    LOAD(feedback_max_age);
+    LOAD(command_max_age);
+    LOAD(max_position_variance);
+    LOAD(takeoff_height);
+    LOAD(vertical_speed);
+    LOAD(landing_speed);
+    LOAD(ground_height);
+    LOAD(ground_tolerance);
+    LOAD(ground_speed);
+    LOAD(ground_dwell);
+    LOAD(operation_timeout);
+    LOAD(max_acceleration);
+    LOAD(max_jerk);
+    LOAD(battery_min);
+    LOAD(battery_max);
+    LOAD(max_attitude_variance);
+    LOAD(ground_angular_speed);
 #undef LOAD
+  } else {
+    p.control.feedback_max_age = j.at("feedback_max_age");
+    p.control.command_max_age = j.at("command_max_age");
+  }
   p.control.channel_map = j.at("channel_map").get<std::array<int, 8>>();
   auto rc_value = [](const nlohmann::json& value) {
     if (!value.is_number_integer() || value.get<std::int64_t>() < 900 ||
@@ -71,18 +82,20 @@ CleanflightProfile CleanflightProfile::load(const nlohmann::json& record) {
   p.control.arm_off = rc_value(j.at("arm_off"));
   p.control.angle_on = rc_value(j.at("angle_on"));
   p.control.idle_throttle = rc_value(j.at("idle_throttle"));
-  p.control.throttle_us = j.at("throttle_us").get<std::vector<double>>();
-  p.control.specific_thrust = j.at("specific_thrust").get<std::vector<double>>();
-  const auto& g = j.at("hold_gains");
-  p.control.hold_gains = {g.at("kp"),
-                          g.at("kd"),
-                          p.control.max_acceleration,
-                          g.at("max_error"),
-                          p.control.state_max_age,
-                          g.at("ki"),
-                          g.at("integral_limit")};
+  if (!manual) {
+    p.control.throttle_us = j.at("throttle_us").get<std::vector<double>>();
+    p.control.specific_thrust = j.at("specific_thrust").get<std::vector<double>>();
+    const auto& g = j.at("hold_gains");
+    p.control.hold_gains = {g.at("kp"),
+                            g.at("kd"),
+                            p.control.max_acceleration,
+                            g.at("max_error"),
+                            p.control.state_max_age,
+                            g.at("ki"),
+                            g.at("integral_limit")};
+  }
   std::string error;
-  if (!p.control.validate(&error))
+  if (!(manual ? p.control.validate_receiver(&error) : p.control.validate(&error)))
     throw std::invalid_argument(error);
   for (auto it = record.at("expected_packets").begin(); it != record.at("expected_packets").end();
        ++it) {
@@ -194,6 +207,16 @@ CleanflightProfile CleanflightProfile::load(const nlohmann::json& record) {
       std::find(boxes.begin(), boxes.end(), 1) == boxes.end() ||
       std::find(boxes.begin(), boxes.end(), 27) == boxes.end())
     throw std::invalid_argument("ARM, ANGLE and FAILSAFE status feedback required");
+  if (manual) {
+    const auto& receiver = p.expected_packets.at(44);
+    const int midpoint = receiver[3] | (int(receiver[4]) << 8);
+    const int mincheck = receiver[5] | (int(receiver[6]) << 8);
+    if (p.control.idle_throttle >= mincheck || p.control.neutral[0] != midpoint ||
+        p.control.neutral[1] != midpoint || p.control.neutral[2] != midpoint)
+      throw std::invalid_argument(
+          "manual neutral must match RX midpoint and idle throttle must be below mincheck");
+    return p;
+  }
   const auto& imu = record.at("imu");
   p.acceleration_scale = imu.at("acceleration_scale").get<Vec3>();
   p.gyro_scale = imu.at("gyro_scale").get<Vec3>();

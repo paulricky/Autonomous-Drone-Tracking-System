@@ -25,7 +25,9 @@ class OperatorReceiver final : public rclcpp::Node {
  public:
   OperatorReceiver()
       : Node("operator_receiver"),
-        session_(declare_parameter("reference_frame_id", std::string{})) {
+        session_(
+            declare_parameter("reference_frame_id", std::string{}),
+            declare_parameter("operating_mode", std::string("autonomous")) == "manual_stabilized") {
     auto path = declare_parameter("key_file", std::string{});
     struct stat info {};
     if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || (info.st_mode & 0077))
@@ -61,6 +63,7 @@ class OperatorReceiver final : public rclcpp::Node {
     permit_ = create_publisher<std_msgs::msg::Bool>("mission/navigation_enabled", 1);
     stop_ = create_publisher<std_msgs::msg::Empty>("mission/navigation_stop", 1);
     shutdown_ = create_publisher<std_msgs::msg::Empty>("flight/shutdown_request", 1);
+    pilot_ = create_publisher<std_msgs::msg::String>("flight/manual_pilot", 1);
     direction_ = create_publisher<geometry_msgs::msg::Vector3>("mission/direction", 1);
     feedback_ = create_subscription<std_msgs::msg::String>(
         "flight/status", 10, [this](std_msgs::msg::String::SharedPtr m) {
@@ -208,6 +211,12 @@ class OperatorReceiver final : public rclcpp::Node {
       last_packet_ = steady();
       try {
         auto decision = session_.handle(m, last_packet_);
+        if (decision.pilot) {
+          std_msgs::msg::String pilot;
+          pilot.data = flight::Json{{"stamp", m.at("time")}, {"pilot", *decision.pilot}}.dump();
+          pilot_->publish(pilot);
+          decision.pilot.reset();
+        }
         execute(decision);
         if (m.value("command", std::string{}) == "QUIT" &&
             session_.response(last_packet_).at("safe_to_quit") == true)
@@ -237,7 +246,7 @@ class OperatorReceiver final : public rclcpp::Node {
   std::string key_, token_, navigation_status_{"waiting"};
   int64_t sequence_{-1}, request_sequence_{-1}, reply_sequence_{};
   double last_packet_{-1e9};
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr operation_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr operation_, pilot_;
   rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr emergency_, stop_, shutdown_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr permit_, authorization_;
   rclcpp::Publisher<geometry_msgs::msg::Vector3>::SharedPtr direction_;

@@ -347,6 +347,56 @@ run_calibration() {
     "$columns" "$rows" "$square" "/var/lib/robotics/calibration/$name/stereo.yaml" \
     "$LEFT_CAMERA_DEVICE" "$RIGHT_CAMERA_DEVICE"
 }
+run_manual() {
+  require_linux
+  prepare_data
+  if [[ ! -e "$data/config/manual_stabilized.yaml" ]]; then
+    python3 - "$data/config" <<'PYTHON'
+from pathlib import Path
+import sys, yaml
+root = Path(sys.argv[1])
+manual = yaml.safe_load(Path('src/robotics_bringup/config/manual_stabilized.yaml').read_text())
+physical = yaml.safe_load((root/'physical_flight.yaml').read_text())
+for node, keys in {
+    'cleanflight_adapter': ('serial_device', 'baud_rate', 'commissioning_file'),
+    'operator_receiver': ('key_file', 'bind_address', 'port'),
+    'onboard_health': ('x1200_i2c_device', 'minimum_ups_voltage_v', 'ups_voltage_v_per_count', 'maximum_cpu_temperature_c'),
+}.items():
+    saved = physical.get(node, {}).get('ros__parameters', {})
+    manual[node]['ros__parameters'].update({key: saved[key] for key in keys if key in saved})
+adapter = manual['cleanflight_adapter']['ros__parameters']
+if 'UNCONFIGURED' in adapter['serial_device']:
+    telemetry = yaml.safe_load((root/'hardware.yaml').read_text()).get('msp_telemetry', {}).get('ros__parameters', {})
+    serial = telemetry.get('serial_device', '')
+    if serial and 'UNCONFIGURED' not in serial:
+        adapter['serial_device'] = serial
+        adapter['baud_rate'] = telemetry.get('baud_rate', adapter['baud_rate'])
+# Output authorization, session state and autonomous requirements are never copied.
+with (root/'manual_stabilized.yaml').open('x') as stream:
+    yaml.safe_dump(manual, stream, sort_keys=False)
+PYTHON
+  fi
+  local serial
+  serial="$(python3 - "$data/config/manual_stabilized.yaml" <<'PYTHON'
+import sys, yaml
+print(yaml.safe_load(open(sys.argv[1]))['cleanflight_adapter']['ros__parameters']['serial_device'])
+PYTHON
+)" || fail "read serial identity from manual_stabilized.yaml"
+  local devices=() device_identities=()
+  map_device "$serial" /dev/serial
+  local bus="${ROBOTICS_I2C_DEVICE:-/dev/i2c-1}"
+  if [[ "$bus" =~ ^/dev/i2c-[0-9]+$ && -c "$bus" && -r "$bus" && -w "$bus" ]]; then
+    devices+=(--device "$bus:$bus:rw")
+  fi
+  require_hardware_available
+  docker run --rm -it --init --stop-timeout 15 --name "$container-flight" --network host --restart no \
+    --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
+    --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-42}" "${devices[@]}" \
+    --mount "type=bind,src=$data/config,dst=/var/lib/robotics/config,readonly" \
+    --mount "type=bind,src=$data/logs,dst=/var/log/robotics" \
+    --mount "type=bind,src=$data/operations,dst=/var/lib/robotics/operations" \
+    "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec python3 /opt/robotics/run_drone.py --mode manual_stabilized'
+}
 run_flight() {
   require_linux
   prepare_data
@@ -373,6 +423,9 @@ run_flight() {
     "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec python3 /opt/robotics/run_drone.py --config /var/lib/robotics/config/physical_flight.yaml'
 }
 case "${1:-}" in
+  manual)
+    run_manual
+    ;;
   flight)
     run_flight
     ;;
@@ -457,7 +510,7 @@ case "${1:-}" in
     docker rm "$rollback_container"
     ;;
   *)
-    echo "usage: $0 {flight|build|start|stop|logs|shell|bench-shell|preflight|capture WIDTH HEIGHT FPS DELTA_MS COUNT [NAME] [FOURCC]|calibrate NAME COLUMNS ROWS SQUARE_M|camera|preview WIDTH HEIGHT FPS [FOURCC]|preview-saved|preview-stop|perception|integrated-preview|telemetry|sensors|integration|diagnose|update|status|rollback|accept-update}" >&2
+    echo "usage: $0 {manual|flight|build|start|stop|logs|shell|bench-shell|preflight|capture WIDTH HEIGHT FPS DELTA_MS COUNT [NAME] [FOURCC]|calibrate NAME COLUMNS ROWS SQUARE_M|camera|preview WIDTH HEIGHT FPS [FOURCC]|preview-saved|preview-stop|perception|integrated-preview|telemetry|sensors|integration|diagnose|update|status|rollback|accept-update}" >&2
     exit 2
     ;;
 esac

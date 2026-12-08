@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <fstream>
+#include <set>
 
 #include "robotics_core/cleanflight_control.hpp"
 #include "robotics_core/msp.hpp"
@@ -261,4 +262,135 @@ TEST(CleanflightProfile, InstalledCleanflight241UsesVersionedSnapshotsAndRetains
     broken["expected_packets"][command] = "00";
     EXPECT_THROW(CleanflightProfile::load(broken), std::invalid_argument);
   }
+}
+
+TEST(ManualReceiver, MinimalProfileNeedsNoAutonomousMeasurements) {
+  std::ifstream file(CLEANFLIGHT_FIXTURE);
+  nlohmann::json j;
+  file >> j;
+  j.erase("imu");
+  j.erase("navigation");
+  const std::set<std::string> receiver_keys{
+      "channel_map", "neutral",  "arm_aux",       "angle_aux",        "arm_on",
+      "arm_off",     "angle_on", "idle_throttle", "feedback_max_age", "command_max_age"};
+  auto original = j["control"];
+  j["control"] = nlohmann::json::object();
+  for (const auto& key : receiver_keys)
+    j["control"][key] = original.at(key);
+  for (const auto* key :
+       {"ground_detector_test", "thrust_and_voltage_test", "imu_axis_scale_bias_test",
+        "timing_test", "takeoff_landing_clearance_test"})
+    j["evidence"].erase(key);
+  EXPECT_NO_THROW(CleanflightProfile::load(j, true));
+  EXPECT_THROW(CleanflightProfile::load(j), std::exception);
+  j["expected_packets"]["64"] = "0100020304050607";
+  EXPECT_THROW(CleanflightProfile::load(j, true), std::exception);
+}
+
+TEST(ManualReceiver, AuthorityBoundsAngleAndConfirmedDisarm) {
+  auto config = laboratory_config();
+  config.channel_map = {1, 0, 3, 2, 4, 5, 7, 6};
+  ManualReceiverControl manual(config);
+  CleanflightFeedback f;
+  f.connected = f.identity_verified = f.settings_verified = f.angle_mode = true;
+  f.stamp = 1;
+  ASSERT_TRUE(manual.pilot({0, 0, 0, 0}, 1));
+  EXPECT_FALSE(manual.request("ARM", 1, f));
+  EXPECT_FALSE(manual.update(1, f).channels);
+  f.pilot_enabled = true;
+  ASSERT_TRUE(manual.update(1, f).channels);
+  EXPECT_FALSE(manual.request("TAKEOFF", 1, f));
+  EXPECT_TRUE(manual.request("ARM", 1, f));
+  auto channels = *manual.update(1, f).channels;
+  EXPECT_EQ(channels[4], config.arm_on);
+  EXPECT_EQ(channels[5], config.angle_on);
+  EXPECT_EQ(channels[2], config.idle_throttle);
+  f.armed = true;
+  f.stamp = 1.01;
+  ASSERT_TRUE(manual.pilot({1, -1, .5, .6}, 1.01));
+  channels = *manual.update(1.01, f).channels;
+  EXPECT_EQ(channels[1], 2000);
+  EXPECT_EQ(channels[0], 1000);
+  EXPECT_EQ(channels[3], 1750);
+  EXPECT_EQ(channels[2], 1600);
+  EXPECT_FALSE(manual.pilot({0, 0, 0, 1.1}, 1.02));
+  EXPECT_FALSE(manual.pilot({0, 0, NAN, 0}, 1.02));
+  EXPECT_FALSE(manual.request("DISARM_GROUNDED", 1.01, f));
+  EXPECT_FALSE(manual.request("DISARM", 1.01, f));
+  ASSERT_TRUE(manual.pilot({0, 0, 0, 0}, 1.03));
+  f.stamp = 1.03;
+  EXPECT_TRUE(manual.request("DISARM_GROUNDED", 1.03, f));
+  EXPECT_EQ((*manual.update(1.03, f).channels)[4], config.arm_off);
+  f.armed = false;
+  EXPECT_TRUE(manual.update(1.03, f).safe_to_shutdown);
+}
+
+TEST(ManualReceiver, LossEmergencyAndReconnectNeverReplayThrottleOrArm) {
+  for (int fault = 0; fault < 6; ++fault) {
+    ManualReceiverControl manual(laboratory_config());
+    CleanflightFeedback f;
+    f.connected = f.identity_verified = f.settings_verified = f.angle_mode = f.pilot_enabled = true;
+    f.stamp = 1;
+    ASSERT_TRUE(manual.pilot({0, 0, 0, 0}, 1));
+    ASSERT_TRUE(manual.request("ARM", 1, f));
+    f.armed = true;
+    ASSERT_TRUE(manual.pilot({.2, .1, .1, .4}, 1.01));
+    f.stamp = 1.01;
+    ASSERT_TRUE(manual.update(1.01, f).channels);
+    double now = 1.02;
+    if (fault == 0)
+      now = 1.3;
+    if (fault == 1)
+      f.connected = false;
+    if (fault == 2)
+      f.pilot_enabled = false;
+    if (fault == 3)
+      f.angle_mode = false;
+    if (fault == 4)
+      f.settings_verified = false;
+    if (fault == 5)
+      manual.request("EMERGENCY", now, f);
+    EXPECT_FALSE(manual.update(now, f).channels);
+    f.connected = f.pilot_enabled = f.angle_mode = f.settings_verified = true;
+    f.armed = false;
+    f.stamp = 2;
+    manual.pilot({0, 0, 0, 0}, 2);
+    EXPECT_FALSE(manual.request("ARM", 2, f));
+    EXPECT_FALSE(manual.update(2, f).channels);
+  }
+}
+
+TEST(ManualReceiver, RearmAfterConfirmedRequestedDisarmBeforeNextControlTick) {
+  ManualReceiverControl manual(laboratory_config());
+  CleanflightFeedback f;
+  f.connected = f.identity_verified = f.settings_verified = f.angle_mode = f.pilot_enabled = true;
+  f.stamp = 1;
+  manual.pilot({0, 0, 0, 0}, 1);
+  ASSERT_TRUE(manual.request("ARM", 1, f));
+  f.armed = true;
+  ASSERT_TRUE(manual.update(1, f).channels);
+  ASSERT_TRUE(manual.request("DISARM_GROUNDED", 1, f));
+  f.armed = false;
+  // STATUS and operator callbacks can run before the next 200 Hz policy update.
+  ASSERT_TRUE(manual.request("ARM", 1, f));
+  const auto output = manual.update(1, f);
+  EXPECT_FALSE(output.emergency);
+  ASSERT_TRUE(output.channels);
+  EXPECT_EQ((*output.channels)[4], 2000);
+}
+
+TEST(ManualReceiver, ExpiredPilotRejectsArmEvenWithCurrentControllerStatus) {
+  ManualReceiverControl manual(laboratory_config());
+  CleanflightFeedback f;
+  f.connected = f.identity_verified = f.settings_verified = f.angle_mode = f.pilot_enabled = true;
+  manual.pilot({0, 0, 0, 0}, 1);
+  f.stamp = 1.2;
+  std::string reason;
+  EXPECT_FALSE(manual.request("ARM", 1.2, f, &reason));
+  EXPECT_NE(reason.find("pilot input expired"), std::string::npos);
+  EXPECT_FALSE(manual.update(1.2, f).channels);
+  ASSERT_TRUE(manual.pilot({0, 0, 0, 0}, 1.2));
+  EXPECT_TRUE(manual.request("ARM", 1.2, f, &reason));
+  ASSERT_TRUE(manual.update(1.2, f).channels);
+  EXPECT_EQ((*manual.update(1.2, f).channels)[4], 2000);
 }

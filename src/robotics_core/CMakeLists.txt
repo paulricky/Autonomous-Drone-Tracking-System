@@ -77,6 +77,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_forward_motion ${PROJECT_NAME})
   ament_add_pytest_test(test_native_operator_ros test/test_native_operator_ros.py
     ENV "NATIVE_OPERATOR_EXECUTABLE=$<TARGET_FILE:operator_receiver_node>" TIMEOUT 30)
+  ament_add_pytest_test(test_manual_receiver_ros test/test_manual_receiver_ros.py
+    ENV "NATIVE_CLEANFLIGHT_EXECUTABLE=$<TARGET_FILE:cleanflight_adapter_node>" "NATIVE_OPERATOR_EXECUTABLE=$<TARGET_FILE:operator_receiver_node>" TIMEOUT 100)
   ament_add_pytest_test(test_stereo_ground_ros test/test_stereo_ground_ros.py
     ENV "NATIVE_CLEANFLIGHT_EXECUTABLE=$<TARGET_FILE:cleanflight_adapter_node>" TIMEOUT 45)
   ament_add_pytest_test(test_px4_adapter_ros test/test_px4_adapter_ros.py

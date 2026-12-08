@@ -91,3 +91,36 @@ TEST(ControllerBoundary, UnverifiedMspCannotExecutePhysicalCommands) {
   EXPECT_FALSE(backend.capabilities().land);
   EXPECT_FALSE(backend.submit_motion({1, {0, 0, 0}, false, "map"}));
 }
+
+TEST(ManualSession, AuthModeIsolationTouchdownAndEmergency) {
+  OperatorSession session("", true);
+  Json feedback{
+      {"connected", true}, {"identity_verified", true}, {"ready", true}, {"armed", false}};
+  feedback["operating_mode"] = "manual_stabilized";
+  session.observe(feedback, 1);
+  session.connected(1);
+  auto command = [](const char* name) {
+    return Json{{"command", name}, {"mode", "manual_stabilized"}};
+  };
+  auto pilot = command("PILOT");
+  pilot["pilot"] = {0., 0., 0., 0.};
+  EXPECT_FALSE(session.handle(pilot, 1).pilot);
+  EXPECT_NE(session.handle({{"command", "ENABLE"}}, 1).result.find("REJECTED"), std::string::npos);
+  session.handle(command("ENABLE"), 1);
+  EXPECT_TRUE(session.handle(pilot, 1).pilot);
+  EXPECT_EQ(session.handle(command("ARM"), 1).operation, "ARM");
+  EXPECT_TRUE(session.handle(command("TAKEOFF"), 1).operation.empty());
+  EXPECT_TRUE(session.handle(command("DIRECTION"), 1).operation.empty());
+  EXPECT_TRUE(session.handle(command("DISARM"), 1).operation.empty());
+  auto disarm = command("DISARM");
+  disarm["ground_confirmed"] = true;
+  EXPECT_EQ(session.handle(disarm, 1).operation, "DISARM_GROUNDED");
+  EXPECT_FALSE(session.navigation_permitted(1));
+  EXPECT_TRUE(session.response(1)["safe_to_quit"]);
+  session.handle(command("EMERGENCY"), 1);
+  EXPECT_FALSE(session.handle(pilot, 1).pilot);
+  session.connected(2);
+  session.observe(feedback, 2);
+  session.handle(command("ENABLE"), 2);
+  EXPECT_FALSE(session.authorized());
+}
