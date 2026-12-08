@@ -247,13 +247,49 @@ run_preview() {
     preview config:=/var/lib/robotics/config/hardware.yaml "left_device:=$LEFT_CAMERA_DEVICE" "right_device:=$RIGHT_CAMERA_DEVICE" \
     "width:=$width" "height:=$height" "fps:=$fps" "pixel_format:=$format"
 }
+saved_acquisition() {
+  # Installed data is authoritative. Never copy template acquisition defaults
+  # over a calibrated installation merely to start diagnostics.
+  python3 - "$data/config/hardware.yaml" <<'PY'
+import sys, yaml
+with open(sys.argv[1]) as stream:
+    data = yaml.safe_load(stream)
+camera = data['uvc_stereo']['ros__parameters']
+values = [camera[key] for key in ('left_device', 'right_device', 'width', 'height', 'fps', 'pixel_format')]
+values.append(data.get('msp_telemetry', {}).get('ros__parameters', {}).get('serial_device', ''))
+for value in values:
+    value = str(value)
+    if any(c in value for c in '\r\n\0'):
+        raise ValueError('invalid saved acquisition value')
+    print(value)
+PY
+}
+run_saved_preview() {
+  require_linux
+  local values
+  values="$(saved_acquisition)" || fail "saved acquisition unavailable; inspect hardware.yaml"
+  local saved=()
+  mapfile -t saved <<< "$values"
+  LEFT_CAMERA_DEVICE="${saved[0]}" RIGHT_CAMERA_DEVICE="${saved[1]}" run_preview "${saved[2]}" "${saved[3]}" "${saved[4]}" "${saved[5]}"
+}
 run_perception() {
   require_linux
+  local values saved=() launch=uvc_stereo.launch.py
+  if [[ -z "${LEFT_CAMERA_DEVICE:-}" || -z "${RIGHT_CAMERA_DEVICE:-}" || "${1:-}" == integrated ]]; then
+    values="$(saved_acquisition)" || fail "saved hardware configuration unavailable"
+    mapfile -t saved <<< "$values"
+    LEFT_CAMERA_DEVICE="${saved[0]}" RIGHT_CAMERA_DEVICE="${saved[1]}"
+  fi
   : "${LEFT_CAMERA_DEVICE:?set LEFT_CAMERA_DEVICE to the calibrated persistent video path}"
   : "${RIGHT_CAMERA_DEVICE:?set RIGHT_CAMERA_DEVICE to the calibrated persistent video path}"
   local devices=() device_identities=()
   map_device "$LEFT_CAMERA_DEVICE" /dev/v4l
   map_device "$RIGHT_CAMERA_DEVICE" /dev/v4l
+  if [[ "${1:-}" == integrated ]]; then
+    FLIGHT_CONTROLLER_DEVICE="${saved[6]}"
+    map_device "$FLIGHT_CONTROLLER_DEVICE" /dev/serial
+    launch=hardware_integration.launch.py
+  fi
   prepare_data
   require_hardware_available
   if docker container inspect "$preview_container" >/dev/null 2>&1; then docker rm "$preview_container"; fi
@@ -264,7 +300,7 @@ run_perception() {
     --mount "type=bind,src=$data/config,dst=/var/lib/robotics/config,readonly" \
     --mount "type=bind,src=$data/logs,dst=/var/log/robotics" \
     --mount "type=bind,src=$data/operations,dst=/var/lib/robotics/operations" \
-    "$image" bash -lc 'source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec ros2 launch robotics_bringup uvc_stereo.launch.py config:=/var/lib/robotics/config/hardware.yaml'
+    "$image" bash -lc "source /opt/ros/jazzy/setup.bash && source /opt/robotics/install/setup.bash && exec ros2 launch robotics_bringup $launch config:=/var/lib/robotics/config/hardware.yaml"
 }
 run_capture() {
   require_linux
@@ -362,6 +398,12 @@ case "${1:-}" in
     shift
     run_preview "$@"
     ;;
+  preview-saved)
+    run_saved_preview
+    ;;
+  integrated-preview)
+    run_perception integrated
+    ;;
   preview-stop)
     if docker container inspect "$preview_container" >/dev/null 2>&1; then
       docker stop "$preview_container"
@@ -415,7 +457,7 @@ case "${1:-}" in
     docker rm "$rollback_container"
     ;;
   *)
-    echo "usage: $0 {flight|build|start|stop|logs|shell|bench-shell|preflight|capture WIDTH HEIGHT FPS DELTA_MS COUNT [NAME] [FOURCC]|calibrate NAME COLUMNS ROWS SQUARE_M|camera|preview WIDTH HEIGHT FPS [FOURCC]|preview-stop|perception|telemetry|sensors|integration|diagnose|update|status|rollback|accept-update}" >&2
+    echo "usage: $0 {flight|build|start|stop|logs|shell|bench-shell|preflight|capture WIDTH HEIGHT FPS DELTA_MS COUNT [NAME] [FOURCC]|calibrate NAME COLUMNS ROWS SQUARE_M|camera|preview WIDTH HEIGHT FPS [FOURCC]|preview-saved|preview-stop|perception|integrated-preview|telemetry|sensors|integration|diagnose|update|status|rollback|accept-update}" >&2
     exit 2
     ;;
 esac

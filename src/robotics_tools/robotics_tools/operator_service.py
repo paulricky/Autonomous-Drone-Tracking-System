@@ -32,6 +32,28 @@ IMAGE_VIEWS = {
 }
 
 
+def unchanged_evidence(previous, current):
+    """Conservative capability scopes for a configuration-only migration."""
+    def parameters(data, node):
+        result = dict(data.get(node, {}).get('ros__parameters', {}))
+        result.pop('configuration_schema_version', None)
+        result.pop('mounting_verified', None) # acceptance state, not measured geometry
+        return result
+    camera_conditions = {'camera_identity', 'stereo_calibration', 'stereo_baseline',
+        'camera_mount', 'stereo_timing', 'depth_validation'}
+    unchanged = []
+    for condition in EVIDENCE_FIELDS:
+        if condition in camera_conditions:
+            nodes = ('uvc_stereo', 'stereo_perception')
+        elif condition == 'range_sensor':
+            nodes = ('range_sensor',)
+        else:
+            nodes = (set(previous) | set(current)) - {'range_sensor', 'deployment'}
+        if all(parameters(previous, node) == parameters(current, node) for node in nodes):
+            unchanged.append(condition)
+    return unchanged
+
+
 class MaintenanceLease:
     """One maintenance writer per persistent installation, including reconnects."""
     def __init__(self, root):
@@ -42,9 +64,12 @@ class MaintenanceLease:
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
+            owner = os.pread(self.fd, 512, 0).decode(errors='replace')
             os.close(self.fd)
             self.fd = None
-            raise ValueError('Another operator maintenance session owns this installation; close it and reconnect after cleanup') from error
+            raise ValueError('Another operator maintenance session owns this installation; close its dashboard and reconnect after cleanup. Owner: '+(owner or 'not recorded')) from error
+        os.ftruncate(self.fd, 0)
+        os.write(self.fd, json.dumps(dict(pid=os.getpid(), started_unix=time.time())).encode())
 
     def close(self):
         if self.fd is not None:
@@ -75,7 +100,7 @@ def observation_state(topic, value, received, monotonic_now, wall_now):
         if not math.isfinite(stamp_age) or stamp_age < -.05 or stamp_age > maximum:
             valid, reason = False, 'Production header timestamp stale/invalid; check clocks, transport and publisher freshness'
     if isinstance(value, dict) and (value.get('invalid', False) or value.get('valid') is False):
-        valid, reason = False, 'Production source reports invalid data; inspect covariance, frames and subsystem diagnostics'
+        valid, reason = False, 'Production source reports invalid data; '+str(value.get('detail', 'inspect covariance, frames and subsystem diagnostics'))
     return dict(value=value if valid else None, age_s=age, source_stamp_age_s=stamp_age,
                 valid=valid, reason=reason, classification=classification)
 
@@ -132,6 +157,7 @@ class OperatorService:
         self.last_metrics = 0
         self.cpu_previous = None
         self.resource_metrics = {}
+        self.reference_start = None
 
     def config_revision(self):
         return file_revision(self.config) if self.config.is_file() else 'unavailable'
@@ -250,12 +276,68 @@ class OperatorService:
             return self.dataset.data
         if command == 'depth_sample':
             return self.depth_sample(request)
+        if command == 'mount_reference':
+            return self.mount_reference(request)
+        if command == 'prepare_physical_config':
+            self.require_preview()
+            from robotics_bringup.hardware_config import validate_camera_preview
+            source = yaml.safe_load((self.config.parent/'hardware.yaml').read_text())
+            validate_camera_preview(source)
+            target = self.config.parent/'physical_flight.yaml'
+            data = yaml.safe_load(target.read_text())
+            original_mount = data.get('stereo_perception', {}).get('ros__parameters', {})
+            verified_mount = original_mount.get('mounting_verified') is True
+            if verified_mount and any(original_mount.get(key) != source['stereo_perception']['ros__parameters'].get(key)
+                    for key in ('calibration_file','body_from_left_optical_translation','body_from_left_optical_rotation_vector')):
+                raise ValueError('Verified production mounting differs from saved hardware; review the existing evidence before migration')
+            # Saved acquisition/calibration/mounting are authoritative, while
+            # production-only fusion/envelope/controller settings are retained.
+            for node, keys in (('uvc_stereo', tuple(source['uvc_stereo']['ros__parameters'])),
+                               ('stereo_perception', ('mode', 'calibration_file', 'max_pair_delta_s',
+                                   'image_max_age_s', 'body_from_left_optical_translation',
+                                   'body_from_left_optical_rotation_vector', 'mounting_verified'))):
+                original = source[node]['ros__parameters']
+                destination = data.setdefault(node, {}).setdefault('ros__parameters', {})
+                for key in keys:
+                    if key in original:
+                        existing = destination.get(key)
+                        if key == 'calibration_file' and existing and 'UNCONFIGURED' not in existing and existing != original[key]:
+                            raise ValueError('Production already references a different calibration; inspect both configurations before migration')
+                        destination[key] = original[key]
+            if verified_mount:
+                data['stereo_perception']['ros__parameters']['mounting_verified'] = True
+            adapter = data.setdefault('cleanflight_adapter', {}).setdefault('ros__parameters', {})
+            adapter['ground_source'] = 'stereo'
+            adapter.setdefault('ground_max_variance_m2', .01)
+            telemetry = source.get('msp_telemetry', {}).get('ros__parameters', {})
+            if telemetry.get('serial_device') and 'UNCONFIGURED' not in telemetry['serial_device']:
+                adapter['serial_device'] = telemetry['serial_device']
+                adapter['baud_rate'] = telemetry.get('baud_rate', 115200)
+                data.setdefault('deployment', {}).setdefault('ros__parameters', {})['controller_device'] = telemetry['serial_device']
+            calibration = source['uvc_stereo']['ros__parameters']['calibration_file']
+            storage = cv2.FileStorage(calibration, cv2.FILE_STORAGE_READ)
+            try:
+                translation = storage.getNode('T').mat() if storage.isOpened() else None
+                baseline = float(np.linalg.norm(translation)) if translation is not None else 0
+            finally:
+                storage.release()
+            if not math.isfinite(baseline) or baseline <= 0:
+                raise ValueError('Existing measured calibration must load before preparing the physical profile')
+            for node in ('uvc_stereo', 'stereo_perception'):
+                parameters = data[node]['ros__parameters']
+                if not parameters.get('baseline_tolerance_m', 0) > 0:
+                    parameters.update(expected_baseline_m=baseline, baseline_tolerance_m=max(.001, .05*baseline))
+            data['deployment']['ros__parameters']['geometry_provenance'] = 'Baseline from saved calibrated T; 5% (minimum 1 mm) configuration-consistency tolerance is an engineering bound, not independent metrology'
+            # Keep old optional IR settings for provenance, but no node consumes
+            # them in the stereo profile. No flight authorization is created.
+            data.setdefault('stereo_perception', {}).setdefault('ros__parameters', {}).update(range_variance=0., range_ground_distance=0.)
+            return self.persist_configuration(target, data)
         if command == 'evidence':
             return self.store.record_evidence(request['condition'], request['value'], kind=request['kind'],
                 note=request['note'], config_revision=self.config_revision(),
                 calibration_revision=(self.dataset.data.get('calibration') or {}).get('revision', '') if self.dataset else '')
         if command == 'readiness':
-            return self.store.readiness(request['mode'], observations=self.live_evidence(), config_revision=self.config_revision())
+            return self.store.readiness(request['mode'], observations=self.live_evidence(request['mode']), config_revision=self.config_revision())
         if command == 'config':
             from robotics_bringup.hardware_config import configuration_schema
             return {'path': str(self.config), 'revision': self.config_revision(),
@@ -294,25 +376,11 @@ class OperatorService:
             # Preview has a writable configuration mount; flight mounts are read-only.
             # Explicitly require acquisition-only node evidence as an additional interlock.
             self.require_preview()
-            from robotics_bringup.hardware_config import validate_camera_preview, configuration_schema
             text = request['text']
             if not isinstance(text, str) or len(text) > 256000:
                 raise ValueError('Configuration must be YAML text below 256 KiB')
             data = yaml.safe_load(text)
-            configuration_schema(data)
-            validate_camera_preview(data)
-            for node in ('cleanflight_adapter', 'autonomy_pipeline'):
-                if data.get(node, {}).get('ros__parameters', {}).get('hardware_output_enabled', False) is not False:
-                    raise ValueError('Operator maintenance cannot enable actuator output')
-            data.setdefault('deployment', {}).setdefault('ros__parameters', {})['configuration_schema_version'] = 1
-            backup = self.config.with_suffix('.yaml.previous')
-            if self.config.exists():
-                backup.write_bytes(self.config.read_bytes())
-            temporary = self.config.with_suffix('.yaml.pending')
-            temporary.write_text(yaml.safe_dump(data, sort_keys=False))
-            temporary.replace(self.config)
-            return {'revision': self.config_revision(), 'requires': 'Preview restart for acquisition settings; production restart after full measured-configuration validation',
-                    'validation': 'Acquisition validated; remaining production/commissioning gates are evaluated by authoritative launch and native nodes'}
+            return self.persist_configuration(self.config, data)
         if command == 'history':
             return self.store.sessions()
         if command == 'export':
@@ -333,6 +401,31 @@ class OperatorService:
                     'datasets': sorted(p.parent.name for p in (self.root / 'calibration').glob('*/dataset.json')),
                     'operator_commands': 'Flight commands use the existing authenticated UDP gateway exclusively'}
         raise ValueError('Unsupported maintenance request')
+
+    def persist_configuration(self, target, data):
+        from robotics_bringup.hardware_config import validate_camera_preview, configuration_schema
+        configuration_schema(data)
+        validate_camera_preview(data)
+        for entry in data.values():
+            if isinstance(entry, dict) and entry.get('ros__parameters', {}).get('hardware_output_enabled', False) is not False:
+                raise ValueError('Operator maintenance cannot enable actuator output')
+        data.setdefault('deployment', {}).setdefault('ros__parameters', {})['configuration_schema_version'] = 1
+        previous_revision = file_revision(target) if target.exists() else 'unavailable'
+        previous_data = yaml.safe_load(target.read_text()) if target.exists() else {}
+        backup = target.with_suffix('.yaml.previous')
+        if target.exists():
+            backup.write_bytes(target.read_bytes())
+            archive = self.root / 'operations' / 'config_backups' / (previous_revision+'.yaml')
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            if not archive.exists():
+                archive.write_bytes(target.read_bytes())
+        temporary = target.with_suffix('.yaml.pending')
+        temporary.write_text(yaml.safe_dump(data, sort_keys=False))
+        temporary.replace(target)
+        self.store.preserve_configuration_evidence(previous_revision, file_revision(target),
+            unchanged_evidence(previous_data, data))
+        return {'path': str(target), 'revision': file_revision(target), 'requires': 'Preview restart for acquisition settings; production restart after full measured-configuration validation',
+                'validation': 'Acquisition validated; remaining production/commissioning gates are evaluated by authoritative launch and native nodes'}
 
     def require_preview(self):
         if self.acquisition().get('calibration_mode') != 'true':
@@ -358,7 +451,7 @@ class OperatorService:
         return {'calibration_revision': result['revision'], 'state': 'persisted configuration; production loading unverified until restart',
                 'guidance': 'Restart production separately after commissioning. Confirm loaded revision in perception diagnostics; preview never starts perception or actuators.'}
 
-    def live_evidence(self):
+    def live_evidence(self, mode='physical'):
         with self.lock:
             observations = dict(self.observations)
         now = time.monotonic()
@@ -374,6 +467,87 @@ class OperatorService:
                     result[key] = item(flight[field], 'flight/status', now-received)
             if type(flight.get('hardware_output_enabled')) is bool:
                 result['actuator_inhibited'] = item(not flight['hardware_output_enabled'], 'flight/status', now-received)
+            if type(flight.get('pilot_enabled')) is bool:
+                result['operator_authorized'] = item(flight['pilot_enabled'], 'flight/status', now-received)
+        controller, controller_received = observations.get('flight_controller/status', ({}, 0))
+        if 'telemetry_fresh' not in result and controller_received:
+            available = observation_state('flight_controller/status', controller, controller_received, now, time.time())['valid']
+            result['telemetry_fresh'] = item(available and controller.get('connected') is True,
+                'flight_controller/status (read-only MSP)', now-controller_received)
+        if mode in ('diagnostics', 'integrated'):
+            entry, stamp = observations.get('perception/diagnostics', ({}, 0))
+            for diagnostic in entry.get('status', []):
+                if diagnostic.get('name') != 'stereo_perception' or now-stamp > .5:
+                    continue
+                values = {v['key']: v['value'] for v in diagnostic.get('values', [])}
+                isolated = values.get('operating_mode') == 'non-actuating calibrated diagnostics' and values.get('state_topic') == 'diagnostics/state_estimate'
+                result['diagnostic_state_isolated'] = item(isolated, 'perception/diagnostics', now-stamp)
+                try:
+                    products = 0 <= float(values.get('observation_age_s', 'inf')) <= .25 and float(values.get('valid_depth_fraction', '0')) > 0
+                except ValueError:
+                    products = False
+                result['perception_valid'] = item(products, 'perception/diagnostics', now-stamp)
+        return result
+
+    def mount_reference(self, request):
+        axis = request.get('axis')
+        if axis not in ('x', 'y', 'z', 'roll', 'pitch', 'yaw'):
+            raise ValueError('Select a positive body translation or right-handed rotation axis')
+        with self.lock:
+            observations = dict(self.observations)
+        now, wall = time.monotonic(), time.time()
+        pose = None
+        for odometry, state in (('diagnostics/visual_odometry', 'diagnostics/state_estimate'),
+                                ('flight/odometry', 'perception/state_estimate'),
+                                ('visual_odometry', 'perception/state_estimate')):
+            value, received = observations.get(odometry, ({}, 0))
+            status, status_received = observations.get(state, ({}, 0))
+            if (now-received > .25 or now-status_received > .25 or status.get('valid') is not True or
+                    not observation_state(odometry, value, received, now, wall)['valid']):
+                continue
+            if value.get('header', {}).get('frame_id') != 'map' or value.get('child_frame_id') != 'base_link':
+                continue
+            p = value['pose']['pose']
+            position = np.array([p['position'][key] for key in ('x', 'y', 'z')], dtype=float)
+            x, y, z, w = [p['orientation'][key] for key in ('x', 'y', 'z', 'w')]
+            if not np.isfinite([*position, x, y, z, w]).all() or abs(x*x+y*y+z*z+w*w-1) > 1e-5:
+                continue
+            rotation = np.array([[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+                [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+                [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]])
+            pose = dict(position=position, rotation=rotation, topic=odometry, received=received)
+            break
+        if pose is None:
+            raise ValueError('Reference motion requires fresh valid map/base_link visual localization; inspect texture, frame age and VO loss diagnostics, then restart diagnostics if reset is required')
+        revision = self.config_revision()
+        if request.get('action') == 'begin':
+            self.reference_start = dict(pose, axis=axis, revision=revision)
+            return {'state': 'reference started', 'axis': axis,
+                    'guidance': 'With no actuator authority, translate along the selected positive FLU axis or rotate right-handed, then finish. Keep textured stereo overlap.'}
+        if request.get('action') != 'finish' or self.reference_start is None:
+            raise ValueError('Begin a reference motion first')
+        start = self.reference_start
+        if start['axis'] != axis or start['revision'] != revision or start['topic'] != pose['topic']:
+            raise ValueError('Reference axis/configuration/source changed; begin again')
+        if pose['received'] <= start['received'] or now-start['received'] > 120:
+            raise ValueError('Reference needs a newer pose within 120 seconds; begin again')
+        displacement = start['rotation'].T @ (pose['position']-start['position'])
+        rotation, _ = cv2.Rodrigues(start['rotation'].T @ pose['rotation'])
+        values = displacement if axis in ('x', 'y', 'z') else rotation[:, 0]
+        index = ('x', 'y', 'z').index(axis) if axis in ('x', 'y', 'z') else ('roll', 'pitch', 'yaw').index(axis)
+        component = float(values[index])
+        off_axis = float(np.linalg.norm(np.delete(values, index)))
+        passed = component > (.03 if axis in ('x', 'y', 'z') else .15) and off_axis < .6*component
+        result = dict(axis=axis, passed=passed, translation_body_start_m=displacement.tolist(),
+            rotation_body_start_rad=rotation[:, 0].tolist(), config_revision=revision,
+            source=pose['topic'], observed_at=wall,
+            guidance='Compare with actual physical direction; this result never sets mounting_verified. Record independently reviewed camera_mount evidence in Hardware & commissioning, then persist mounting_verified in acquisition-only preview.' if passed else
+                'Reference direction/magnitude failed: inspect camera order, optical-to-FLU transform, motion axis and tracking; repeat without changing recorded calibration arbitrarily.')
+        path = self.root / 'operations' / 'mount_reference.json'
+        records = json.loads(path.read_text()) if path.exists() else {}
+        records[axis] = result
+        atomic_json(path, records)
+        self.reference_start = None
         return result
 
     def depth_sample(self, request):
@@ -508,14 +682,18 @@ def main():
     parser.add_argument('--data', default='/var/lib/robotics')
     parser.add_argument('--config', default='/var/lib/robotics/config/hardware.yaml')
     args, ros_arguments = parser.parse_known_args()
-    lease = MaintenanceLease(Path(args.data) / 'operations')
+    try:
+        lease = MaintenanceLease(Path(args.data) / 'operations')
+    except ValueError as error:
+        print(json.dumps({'error': str(error)}), flush=True)
+        return
     import rclpy
     from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy, ReliabilityPolicy
-    from sensor_msgs.msg import Image, PointCloud2
+    from sensor_msgs.msg import Image, PointCloud2, Imu
     from nav_msgs.msg import Odometry
     from diagnostic_msgs.msg import DiagnosticArray
     from std_msgs.msg import String
-    from flight_interfaces.msg import VehicleState, TimedTrajectory, PlannerStatus, FlightControllerStatus, MspControllerIdentity, MspRawTelemetry
+    from flight_interfaces.msg import VehicleState, TimedTrajectory, PlannerStatus, FlightControllerStatus, MspControllerIdentity, MspRawTelemetry, GroundObservation
     from tf2_msgs.msg import TFMessage
     from cv_bridge import CvBridge
     from rosidl_runtime_py.convert import message_to_ordereddict
@@ -528,7 +706,7 @@ def main():
         service.image(topic, bridge.imgmsg_to_cv2(message, desired_encoding='passthrough'),
                       message.header.stamp.sec + message.header.stamp.nanosec * 1e-9, message.header.frame_id)
     def set_view(view):
-        cloud_topics = ('perception/occupied_points', 'mapping/occupied_voxels')
+        cloud_topics = ('perception/occupied_points', 'diagnostics/occupied_points', 'mapping/occupied_voxels')
         desired = set(IMAGE_VIEWS.get(view, ()))
         if service.spatial_enabled:
             desired.update(cloud_topics)
@@ -563,11 +741,16 @@ def main():
     service.subscribe = set_view
     for topic, kind in (('flight/status', String), ('flight/onboard_health', String),
                         ('mission/status', String), ('perception/diagnostics', DiagnosticArray),
+                        ('flight/clearance', String),
                         ('flight/range_status', String), ('flight_controller/identity', MspControllerIdentity),
                         ('flight_controller/raw_telemetry', MspRawTelemetry),
                         ('diagnostics', DiagnosticArray), ('flight_controller/status', FlightControllerStatus),
                         ('planning/status', PlannerStatus), ('tf', TFMessage),
                         ('visual_odometry', Odometry), ('flight/odometry', Odometry),
+                        ('diagnostics/visual_odometry', Odometry), ('diagnostics/odometry', Odometry),
+                        ('diagnostics/state_estimate', VehicleState),
+                        ('diagnostics/imu', Imu),
+                        ('diagnostics/ground', GroundObservation), ('perception/ground', GroundObservation),
                         ('perception/state_estimate', VehicleState), ('planning/trajectory', TimedTrajectory)):
         def receive(message, topic=topic):
             value = decode_observation(message.data if isinstance(message, String) else message_to_ordereddict(message))

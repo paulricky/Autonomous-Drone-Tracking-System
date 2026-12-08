@@ -37,6 +37,7 @@ target_link_libraries(operator_receiver_node operator_session)
 ament_target_dependencies(operator_receiver_node rclcpp std_msgs geometry_msgs)
 add_executable(hardware_monitor_node src/hardware_monitor_node.cpp)
 add_executable(msp_telemetry_node src/msp_telemetry_node.cpp)
+ament_target_dependencies(msp_telemetry_node sensor_msgs tf2_ros)
 add_executable(cleanflight_adapter_node src/cleanflight_adapter_node.cpp)
 add_executable(range_sensor_node src/range_sensor_node.cpp)
 add_executable(onboard_health_node src/onboard_health_node.cpp)
@@ -76,6 +77,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_forward_motion ${PROJECT_NAME})
   ament_add_pytest_test(test_native_operator_ros test/test_native_operator_ros.py
     ENV "NATIVE_OPERATOR_EXECUTABLE=$<TARGET_FILE:operator_receiver_node>" TIMEOUT 30)
+  ament_add_pytest_test(test_stereo_ground_ros test/test_stereo_ground_ros.py
+    ENV "NATIVE_CLEANFLIGHT_EXECUTABLE=$<TARGET_FILE:cleanflight_adapter_node>" TIMEOUT 45)
   ament_add_pytest_test(test_px4_adapter_ros test/test_px4_adapter_ros.py
     ENV "NATIVE_ADAPTER_EXECUTABLE=$<TARGET_FILE:px4_flight_adapter_node>" TIMEOUT 30)
   ament_add_gtest(test_operator_session test/test_operator_session.cpp)

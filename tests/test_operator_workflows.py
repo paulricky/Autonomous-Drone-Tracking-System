@@ -214,10 +214,11 @@ def test_remote_transport_bounds_and_command_escaping(monkeypatch):
     with pytest.raises(ValueError, match='Select hardware'):
         remote.connect('operator@pi', 'robotics-preview', '$(touch bad)')
     remote.process = SimpleNamespace(poll=lambda: None, terminate=lambda: None, stdin=None, wait=lambda timeout: 0)
+    remote.state = 'connected'
     for _ in range(16):
         remote.request('view', view='none')
     with pytest.raises(queue.Full):
-        remote.request('hello')
+        remote.request('view', view='none')
     remote.close()
     assert remote.pending.empty() and remote.received == 0
 
@@ -309,3 +310,120 @@ def test_real_tk_workflows_with_service_results(service):
         assert connection.calls == ['HOLD']
     finally:
         app.close()
+
+
+def test_mount_reference_records_body_motion_without_promoting_mounting(service):
+    instance, _ = service
+    def pose(x, y=0., z=0.):
+        now = time.time()
+        header = dict(frame_id='map', stamp=dict(sec=int(now), nanosec=int((now%1)*1e9)))
+        instance.observation('diagnostics/state_estimate', dict(header=header, valid=True))
+        instance.observation('diagnostics/visual_odometry', dict(header=header, child_frame_id='base_link',
+            pose=dict(pose=dict(position=dict(x=x,y=y,z=z), orientation=dict(x=0.,y=0.,z=0.,w=1.)))))
+    with pytest.raises(ValueError, match='fresh valid'):
+        instance.command(dict(command='mount_reference', action='begin', axis='x'))
+    pose(0.)
+    instance.command(dict(command='mount_reference', action='begin', axis='x'))
+    pose(.10)
+    result = instance.command(dict(command='mount_reference', action='finish', axis='x'))
+    assert result['passed'] and result['translation_body_start_m'] == pytest.approx([.1,0.,0.])
+    assert not yaml.safe_load(instance.config.read_text())['stereo_perception']['ros__parameters']['mounting_verified']
+    assert 'camera_mount' not in instance.store.evidence()['records']
+    assert json.loads((instance.root/'operations/mount_reference.json').read_text())['x']['passed']
+    pose(0.)
+    instance.command(dict(command='mount_reference', action='begin', axis='y'))
+    pose(0.,-.1)
+    assert not instance.command(dict(command='mount_reference', action='finish', axis='y'))['passed']
+    instance.observations['diagnostics/state_estimate'] = ({'valid':False}, time.monotonic())
+    with pytest.raises(ValueError, match='fresh valid'):
+        instance.command(dict(command='mount_reference', action='begin', axis='z'))
+
+
+def test_schema_and_ir_exclusion_migration_preserve_unrelated_evidence_and_calibration(service, monkeypatch):
+    instance, settings = service
+    acquisition(instance, settings)
+    from robotics_bringup import hardware_config
+    monkeypatch.setattr(hardware_config, 'validate_device', lambda device, _: 1 if 'left' in device else 2)
+    original = yaml.safe_load(instance.config.read_text())
+    original['range_sensor'] = {'ros__parameters': {'source':'unavailable'}}
+    original.setdefault('deployment', {}).setdefault('ros__parameters', {})['configuration_schema_version'] = 0
+    instance.config.write_text(yaml.safe_dump(original))
+    revision = instance.config_revision()
+    instance.command(dict(command='evidence', condition='camera_mount', value={'translation':[.052,.030,.035]},
+        kind='manually_measured', note='Recorded installation; physical motion verification pending'))
+    changed = dict(original)
+    changed.pop('range_sensor')
+    result = instance.command(dict(command='save_config', text=yaml.safe_dump(changed)))
+    record = instance.store.evidence()['records']['camera_mount']
+    assert record['config_revision'] == result['revision'] and record['kind'] == 'manually_measured'
+    assert record['configuration_migrations'][0]['previous'] == revision
+    assert (instance.root/'operations/config_backups'/f'{revision}.yaml').is_file()
+    data = yaml.safe_load(instance.config.read_text())
+    assert data['stereo_perception'] == original['stereo_perception']
+    assert data['uvc_stereo'] == original['uvc_stereo']
+    previous = record.copy()
+    instance.command(dict(command='save_config', text=instance.config.read_text()))
+    assert instance.store.evidence()['records']['camera_mount'] == previous
+    checks = instance.command(dict(command='readiness',mode='controlled_testing'))['checks']
+    assert 'range_sensor' not in {check['condition'] for check in checks}
+    assert 'stereo_ground' in {check['condition'] for check in checks}
+
+
+def test_prepare_stereo_physical_profile_is_idempotent_preserves_measurements_and_never_authorizes(service, monkeypatch):
+    instance, settings = service
+    from robotics_bringup import hardware_config
+    monkeypatch.setattr(hardware_config, 'validate_device', lambda device, _: 1 if 'left' in device else 2)
+    target = instance.config.parent/'physical_flight.yaml'
+    template = Path(__file__).parents[1]/'src/robotics_bringup/config/physical_flight.yaml'
+    target.write_bytes(template.read_bytes())
+    calibration = instance.root/'measured.yaml'
+    storage = cv2.FileStorage(str(calibration), cv2.FILE_STORAGE_WRITE)
+    storage.write('T', np.array([[-.0554657998],[0.],[0.]]))
+    storage.release()
+    digest = calibration.read_bytes()
+    data = yaml.safe_load(instance.config.read_text())
+    data['uvc_stereo']['ros__parameters'].update(calibration_file=str(calibration), fps=100., pixel_format='MJPG')
+    data['stereo_perception']['ros__parameters'].update(calibration_file=str(calibration),
+        body_from_left_optical_translation=[.052,.030,.035], body_from_left_optical_rotation_vector=[0.,0.,0.])
+    instance.config.write_text(yaml.safe_dump(data))
+    original_hardware = instance.config.read_bytes()
+    with pytest.raises(ValueError, match='acquisition-only'):
+        instance.command(dict(command='prepare_physical_config'))
+    acquisition(instance, settings)
+    instance.command(dict(command='prepare_physical_config'))
+    first = target.read_bytes()
+    instance.command(dict(command='prepare_physical_config'))
+    assert target.read_bytes() == first
+    assert instance.config.read_bytes() == original_hardware and calibration.read_bytes() == digest
+    physical = yaml.safe_load(first)
+    assert physical['uvc_stereo']['ros__parameters']['fps'] == 100.
+    assert physical['stereo_perception']['ros__parameters']['mounting_verified'] is False
+    assert physical['stereo_perception']['ros__parameters']['body_from_left_optical_translation'] == [.052,.030,.035]
+    assert physical['cleanflight_adapter']['ros__parameters']['ground_source'] == 'stereo'
+    assert physical['cleanflight_adapter']['ros__parameters']['hardware_output_enabled'] is False
+    assert physical['stereo_perception']['ros__parameters']['range_variance'] == 0.
+    hardware_config.validate_stereo_baseline(physical['uvc_stereo']['ros__parameters'], physical['stereo_perception']['ros__parameters'])
+    physical['stereo_perception']['ros__parameters']['mounting_verified'] = True
+    target.write_text(yaml.safe_dump(physical))
+    instance.command(dict(command='prepare_physical_config'))
+    assert yaml.safe_load(target.read_text())['stereo_perception']['ros__parameters']['mounting_verified'] is True
+    physical['stereo_perception']['ros__parameters']['body_from_left_optical_translation'][0] += .01
+    target.write_text(yaml.safe_dump(physical))
+    before = target.read_bytes()
+    with pytest.raises(ValueError, match='mounting'):
+        instance.command(dict(command='prepare_physical_config'))
+    assert target.read_bytes() == before
+
+
+def test_diagnostic_readiness_uses_actual_read_only_telemetry_without_inventing_inhibition(service):
+    instance, _ = service
+    instance.observation('flight_controller/status', dict(connected=True, hardware_output_enabled=False))
+    instance.observation('perception/diagnostics', dict(status=[dict(name='stereo_perception', level=1,
+        values=[dict(key=k,value=v) for k,v in dict(operating_mode='non-actuating calibrated diagnostics',
+            state_topic='diagnostics/state_estimate', observation_age_s='0.05', valid_depth_fraction='.4').items()])]))
+    physical = instance.live_evidence('physical')
+    assert physical['telemetry_fresh']['value'] is True
+    assert 'actuator_inhibited' not in physical and 'perception_valid' not in physical
+    diagnostic = instance.live_evidence('integrated')
+    assert diagnostic['diagnostic_state_isolated']['value'] and diagnostic['perception_valid']['value']
+    assert 'actuator_inhibited' not in diagnostic

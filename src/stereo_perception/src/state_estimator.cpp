@@ -44,11 +44,18 @@ EstimatedState StateEstimator::update(const OdometryResult& o, double stamp) {
                               std::abs(o.previous_to_current(3, 1)) <= 1e-9 &&
                               std::abs(o.previous_to_current(3, 2)) <= 1e-9 &&
                               std::abs(o.previous_to_current(3, 3) - 1.) <= 1e-9;
+  // Startup may include cold OpenCV initialization or insufficient texture.
+  // No pose has been accepted yet, so keep initialization inhibited and use a
+  // subsequent contiguous pair. Once tracking has begun, loss remains latched.
+  if (!lost_ && state_.quality == LocalizationQuality::initializing && geometry_valid &&
+      (!o.valid || dt > .5))
+    return state_;
   if (lost_ || !o.valid || o.inliers < 20 || !std::isfinite(o.reprojection_error) ||
       o.reprojection_error < 0 || o.reprojection_error > 1.5 || dt > .5 || !geometry_valid) {
     lost_ = true;
     state_.quality = LocalizationQuality::lost;
     fusion_lost_ = true;
+    fusion_failure_ = "visual localization lost";
     state_.velocity = {};
     return state_;
   }
@@ -62,6 +69,7 @@ EstimatedState StateEstimator::update(const OdometryResult& o, double stamp) {
     lost_ = true;
     state_.quality = LocalizationQuality::lost;
     fusion_lost_ = true;
+    fusion_failure_ = "visual motion exceeds bounds";
     return state_;
   }
   const double alpha = dt / (.15 + dt);
@@ -86,12 +94,18 @@ EstimatedState StateEstimator::update(const OdometryResult& o, double stamp) {
 }
 
 void StateEstimator::configure_fusion(const FusionConfig& c) {
-  for (double v : {c.visual_position_variance, c.visual_attitude_variance, c.bias_walk_variance,
-                   c.gyro_bias_walk_variance, c.max_position_variance, c.max_visual_age,
-                   c.max_imu_gap, c.stationary_acceleration_error, c.stationary_rate,
-                   c.timestamp_uncertainty, c.range_variance, c.range_ground_distance})
+  for (double v :
+       {c.visual_position_variance, c.visual_attitude_variance, c.bias_walk_variance,
+        c.gyro_bias_walk_variance, c.max_position_variance, c.max_visual_age, c.max_imu_gap,
+        c.stationary_acceleration_error, c.stationary_rate, c.timestamp_uncertainty})
     if (!std::isfinite(v) || v <= 0)
       throw std::invalid_argument("measured fusion parameters required");
+  // Legacy range corrections are optional. Stereo/IMU fusion has no IR prerequisite.
+  if (!std::isfinite(c.range_variance) || !std::isfinite(c.range_ground_distance) ||
+      c.range_variance < 0 || c.range_ground_distance < 0 ||
+      ((c.range_variance > 0) != (c.range_ground_distance > 0)))
+    throw std::invalid_argument(
+        "optional range fusion requires both variance and ground reference");
   if (c.max_visual_age > .25 || c.max_imu_gap > .1 || c.stationary_samples < 20 ||
       c.stationary_samples > 1000 || !cv::checkRange(cv::Mat(c.body_from_camera)))
     throw std::invalid_argument("invalid fusion bounds or extrinsics");
@@ -171,6 +185,7 @@ bool StateEstimator::inertial(const InertialSample& m) {
   if (last_inertial_stamp_ > 0 && m.stamp - last_inertial_stamp_ > fusion_config_.max_imu_gap &&
       history_size_) {
     fusion_lost_ = true;
+    fusion_failure_ = "IMU timestamp gap exceeds bound";
     return false;
   }
   last_inertial_stamp_ = m.stamp;
@@ -245,6 +260,7 @@ void StateEstimator::correct_visual(const EstimatedState& visual) {
   if (!invertible || !cv::checkRange(cv::Mat(inverse)) ||
       innovation.dot(inverse * innovation) > 16.266) {
     fusion_lost_ = true;
+    fusion_failure_ = "visual position innovation rejected";
     return;
   }
   cv::Matx<double, 9, 3> cross;
@@ -272,6 +288,7 @@ void StateEstimator::correct_visual(const EstimatedState& visual) {
   if (yaw_error * yaw_error >
       16.266 * (fusion_config_.visual_attitude_variance + state.attitude_variance)) {
     fusion_lost_ = true;
+    fusion_failure_ = "visual yaw innovation rejected";
     return;
   }
   yaw_alignment_ += yaw_error * state.attitude_variance /
@@ -287,9 +304,10 @@ void StateEstimator::correct_visual(const EstimatedState& visual) {
   }
 }
 bool StateEstimator::range(double distance, double stamp, double variance) {
-  if (!history_size_ || fusion_lost_ || !std::isfinite(distance) || distance < .1 ||
-      distance > .8 || !std::isfinite(variance) || variance < fusion_config_.range_variance ||
-      !std::isfinite(stamp) || stamp <= last_range_stamp_)
+  if (fusion_config_.range_variance <= 0 || !history_size_ || fusion_lost_ ||
+      !std::isfinite(distance) || distance < .1 || distance > .8 || !std::isfinite(variance) ||
+      variance < fusion_config_.range_variance || !std::isfinite(stamp) ||
+      stamp <= last_range_stamp_)
     return false;
   auto& state = frame(history_size_ - 1).state;
   if (std::abs(stamp - state.stamp) > fusion_config_.max_imu_gap ||

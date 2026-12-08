@@ -31,11 +31,15 @@ std::optional<Ident> decode_ident(const Packet& p) {
     return std::nullopt;
   return Ident{p.payload[0], p.payload[1], p.payload[2], u32(p.payload, 3)};
 }
-std::optional<Status> decode_status(const Packet& p) {
-  if (p.error || p.command != kStatus || p.payload.size() != 11)
+std::optional<Status> decode_status(const Packet& p, bool cleanflight_2_4) {
+  // CLFL_v2.4.1 MSP_STATUS adds load, reserved cycle time, extended mode
+  // count and arming-disable flags. Never guess this layout on unknown firmware.
+  if (p.error || p.command != kStatus ||
+      (cleanflight_2_4 ? p.payload.size() != 21 || p.payload[15] != 0 || p.payload[16] > 32
+                       : p.payload.size() != 11))
     return std::nullopt;
-  return Status{u16(p.payload, 0), u16(p.payload, 2), u16(p.payload, 4), u32(p.payload, 6),
-                p.payload[10]};
+  return Status{u16(p.payload, 0), u16(p.payload, 2), u16(p.payload, 4),
+                u32(p.payload, 6), p.payload[10],     cleanflight_2_4 ? u32(p.payload, 17) : 0};
 }
 std::optional<Analog> decode_analog(const Packet& p) {
   if (p.error || p.command != kAnalog || p.payload.size() != 7)

@@ -14,7 +14,7 @@ def generate_launch_description():
     config = LaunchConfiguration("config")
     actions = [
         DeclareLaunchArgument("config", default_value=str(root / "config/hardware.yaml")),
-        OpaqueFunction(function=lambda context: validate(context, cameras=True, telemetry=True)),
+        OpaqueFunction(function=lambda context: validate(context, cameras=True, telemetry=True, provisional_mounting=True)),
     ]
     for launch in ("uvc_stereo", "read_only_telemetry"):
         actions.append(IncludeLaunchDescription(

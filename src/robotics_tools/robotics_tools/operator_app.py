@@ -27,9 +27,13 @@ class RemoteMaintenance:
         self.received = 0
         self.events = queue.Queue(32)
         self.pending = queue.Queue(16)
-        self.error = 'Maintenance disconnected'
+        self.error = 'Connect maintenance to a running onboard container first'
         self.sequence = 0
         self.generation = 0
+        self.state = 'disconnected'
+        self.hello_id = None
+        self.threads = []
+        self.clock_offset = 0
 
     def connect(self, host, container, config='/var/lib/robotics/config/hardware.yaml'):
         self.close()
@@ -45,7 +49,17 @@ class RemoteMaintenance:
             host, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         self.process = process
         self.error = ''
+        self.state = 'connecting'
         generation = self.generation
+        pending, events = self.pending, self.events
+        self.sequence += 1
+        self.hello_id = self.sequence
+        pending.put_nowait(dict(id=self.hello_id, command='hello'))
+        deadline = time.monotonic() + 15
+        def failed(detail):
+            if generation == self.generation:
+                self.state = 'failed'
+                self.error = detail
         def receive():
             try:
                 for line in process.stdout:
@@ -54,40 +68,65 @@ class RemoteMaintenance:
                     if len(line) > 16 * 1024 * 1024:
                         raise ValueError('Remote diagnostic packet exceeded limit')
                     packet = json.loads(line)
-                    self.snapshot = packet.get('snapshot', {})
-                    self.received = time.monotonic()
+                    if 'snapshot' in packet:
+                        self.snapshot = packet['snapshot']
+                        self.received = time.monotonic()
                     for reply in packet.get('replies', []):
-                        self.events.put(reply, timeout=1)
+                        if reply.get('id') == self.hello_id:
+                            if 'error' in reply:
+                                failed(reply['error'])
+                            else:
+                                self.state = 'connected'
+                                self.error = ''
+                                generated = packet.get('snapshot', {}).get('remote_unix')
+                                if type(generated) in (int, float) and math.isfinite(generated):
+                                    self.clock_offset = time.time() - generated
+                        events.put(reply, timeout=1)
                     if packet.get('error'):
                         self.error = packet['error']
+                        events.put({'error': packet['error']}, timeout=1)
+                    self.snapshot['_clock_offset_s'] = self.clock_offset
                 if generation == self.generation:
-                    self.error = 'Maintenance disconnected; reconnect to the running container. Native watchdogs remain independent.'
+                    failed(self.error or 'Maintenance disconnected; reconnect to the running container. Native watchdogs remain independent.')
             except Exception as error:
                 if generation == self.generation:
-                    self.error = str(error)
+                    failed(str(error) or 'Maintenance response queue full; reconnect after checking GUI responsiveness')
         def send():
             try:
                 while process.poll() is None and generation == self.generation:
+                    if self.state == 'failed':
+                        process.stdin.close()
+                        return
+                    if self.state == 'connecting' and time.monotonic() > deadline:
+                        failed('Maintenance initialization timed out; inspect SSH, container and exclusive-session ownership')
+                        process.stdin.close()
+                        return
                     try:
-                        request = self.pending.get(timeout=.2)
+                        request = pending.get(timeout=.2)
                     except queue.Empty:
                         continue
                     process.stdin.write(json.dumps(request, allow_nan=False) + '\n')
                     process.stdin.flush()
             except (BrokenPipeError, OSError) as error:
                 if generation == self.generation:
-                    self.error = str(error)
+                    failed(str(error))
         def errors():
             for line in process.stderr:
                 if generation == self.generation:
                     self.error = line.strip()[-1000:]
         for action in (receive, send, errors):
-            threading.Thread(target=action, daemon=True).start()
-        self.request('hello')
+            thread = threading.Thread(target=action, daemon=True)
+            self.threads.append(thread)
+            thread.start()
+        return self.hello_id
 
     def request(self, command, **values):
         if self.process is None or self.process.poll() is not None:
-            raise ValueError('Connect maintenance to a running onboard container first')
+            raise ValueError(self.error or 'Connect maintenance to a running onboard container first')
+        if self.state != 'connected':
+            raise ValueError(self.error or 'Maintenance initialization is pending; wait for the authenticated hello response')
+        if command == 'hello':
+            raise ValueError('Maintenance is already initialized; reconnect to refresh installation identity')
         self.sequence += 1
         self.pending.put_nowait(dict(id=self.sequence, command=command, **values))
         return self.sequence
@@ -107,10 +146,17 @@ class RemoteMaintenance:
                     self.process.kill()
                     self.process.wait(timeout=1)
         self.process = None
+        for thread in self.threads:
+            thread.join(timeout=.25)
+        self.threads = []
         self.pending = queue.Queue(16)
         self.events = queue.Queue(32)
         self.snapshot = {}
         self.received = 0
+        self.state = 'disconnected'
+        self.error = 'Connect maintenance to a running onboard container first'
+        self.hello_id = None
+        self.clock_offset = 0
 
 
 class OperatorApplication:
@@ -215,8 +261,10 @@ class OperatorApplication:
         rendered = value if isinstance(value, str) else json.dumps(value, indent=2, allow_nan=False)
         if self.displayed_text.get(str(widget)) == rendered:
             return
+        top = widget.index('@0,0')
         widget.delete('1.0', 'end')
         widget.insert('end', rendered)
+        widget.yview(top)
         self.displayed_text[str(widget)] = rendered
 
     def call(self, command, callback=None, **values):
@@ -228,7 +276,7 @@ class OperatorApplication:
             self.callbacks[request] = callback
             return request
         except (ValueError, queue.Full) as error:
-            self.notice.set(str(error))
+            self.notice.set(str(error) or 'Maintenance request queue is full; wait for pending results before retrying')
 
     def connection_page(self):
         page = self.pages['Connection']
@@ -246,21 +294,24 @@ class OperatorApplication:
         actions = self.ttk.Frame(page)
         actions.pack(fill='x', pady=8)
         self.ttk.Button(actions, text='Connect / reconnect maintenance', command=self.connect).pack(side='left')
-        self.ttk.Button(actions, text='Start acquisition-only preview', command=lambda: self.preview_lifecycle(True)).pack(side='left')
+        self.ttk.Button(actions, text='Start saved acquisition', command=lambda: self.preview_lifecycle('saved')).pack(side='left')
         self.ttk.Button(actions, text='Stop acquisition-only preview', command=lambda: self.preview_lifecycle(False)).pack(side='left')
         self.ttk.Button(actions, text='Start calibrated diagnostics', command=lambda: self.preview_lifecycle('perception')).pack(side='left')
+        self.ttk.Button(page, text='Start integrated read-only diagnostics (saved cameras + MSP)', command=lambda: self.preview_lifecycle('integrated')).pack(anchor='w')
         self.connection_text = self.text(page)
         self.show(self.connection_text, '1. Verify SSH key access and trusted host identity.\n2. Enter measured persistent camera identities in Stereo calibration.\n3. Start acquisition-only preview, then connect maintenance.\n4. For production diagnostics select the existing production container instead. No second camera owner is started.\n5. Start the webcam independently from the Flight dashboard. A missing pointing reference never prevents calibration or diagnostics.\n6. Operator session, arm and takeoff remain separate authorized requests.\n\nSource/image/container revision: use Pi deployment status; maintenance hello reports configuration revision.\nSensing restriction: forward stereo provides no surrounding turning/braking-volume guarantee.')
 
     def connect(self):
         try:
-            self.maintenance.connect(self.ssh.get(), self.container.get(), self.config_target.get())
+            request = self.maintenance.connect(self.ssh.get(), self.container.get(), self.config_target.get())
             self.callbacks.clear()
             self.active_monitor_selection = None
             def initialized(result):
                 self.show(self.connection_text, result)
+                self.notice.set('Authenticated maintenance connected; no flight session enabled')
                 self.select_visible_products()
-            self.call('hello', initialized)
+                self.load_configuration()
+            self.callbacks[request] = initialized
             self.notice.set('Connecting authenticated SSH maintenance; no flight session enabled')
         except (ValueError, OSError) as error:
             self.notice.set(str(error))
@@ -276,10 +327,10 @@ class OperatorApplication:
                 repository = '${HOME}/' + shlex.quote(repository[2:])
             else:
                 repository = shlex.quote(repository)
-            args = ['bash', 'scripts/pi_deploy.sh', 'perception'] if start == 'perception' else ['bash', 'scripts/pi_deploy.sh', 'preview', str(settings['width']), str(settings['height']), str(settings['fps']), settings['pixel_format']] if start else ['bash', 'scripts/pi_deploy.sh', 'preview-stop']
-            identities = ['LEFT_CAMERA_DEVICE='+self.capture_values['left_camera_id'].get(), 'RIGHT_CAMERA_DEVICE='+self.capture_values['right_camera_id'].get()] if start else []
+            args = ['bash', 'scripts/pi_deploy.sh', {'saved': 'preview-saved', 'perception': 'perception', 'integrated': 'integrated-preview'}[start]] if isinstance(start, str) else ['bash', 'scripts/pi_deploy.sh', 'preview', str(settings['width']), str(settings['height']), str(settings['fps']), settings['pixel_format']] if start else ['bash', 'scripts/pi_deploy.sh', 'preview-stop']
+            identities = ['LEFT_CAMERA_DEVICE='+self.capture_values['left_camera_id'].get(), 'RIGHT_CAMERA_DEVICE='+self.capture_values['right_camera_id'].get()] if start is True else []
             command = 'cd ' + repository + ' && ' + shlex.join(['env', *identities, *args])
-            self.notice.set('Starting acquisition-only preview…' if start else 'Stopping acquisition-only preview…')
+            self.notice.set('Starting provisional calibrated diagnostics…' if start == 'perception' else 'Starting acquisition-only preview…' if start else 'Stopping camera diagnostics…')
             def action():
                 try:
                     result = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', destination, command], capture_output=True, text=True, timeout=30)
@@ -530,7 +581,11 @@ class OperatorApplication:
         def result(quality):
             self.last_capture.set('Last capture: ACCEPTED and persisted' if quality.get('accepted') else
                                   'Last capture: REJECTED — '+'; '.join(quality.get('reasons', [])))
-        self.call('capture', result)
+        request = self.call('capture', result)
+        if request is None:
+            self.last_capture.set('Capture not submitted — '+self.notice.get())
+        else:
+            self.capture_request = request
 
     def persist_camera_settings(self):
         from dataclasses import asdict
@@ -592,7 +647,22 @@ class OperatorApplication:
         distance = self.ttk.Frame(page)
         distance.pack(fill='x')
         self.reference_distance = self.entry(distance, 0, 'Independent reference target distance (m); select Depth and click target', '')
+        reference = self.ttk.Frame(page)
+        reference.pack(fill='x')
+        self.reference_axis = self.tk.StringVar(value='x')
+        self.ttk.Label(reference, text='Mount reference: positive FLU translation / right-handed rotation').pack(side='left')
+        self.ttk.Combobox(reference, textvariable=self.reference_axis, values=('x', 'y', 'z', 'roll', 'pitch', 'yaw'), state='readonly', width=6).pack(side='left')
+        for action in ('begin', 'finish'):
+            self.ttk.Button(reference, text=action.title()+' reference', command=lambda a=action: self.call('mount_reference',
+                self.show_reference_result,
+                action=a, axis=self.reference_axis.get())).pack(side='left')
+        self.ground_summary = self.tk.StringVar(value='Stereo ground: unavailable')
+        self.ttk.Label(page, textvariable=self.ground_summary, wraplength=1100).pack(fill='x')
         self.diagnostic_text = self.text(page)
+
+    def show_reference_result(self, result):
+        self.reference_result = result
+        self.notice.set(result.get('guidance', 'Reference recorded'))
 
     def depth_click(self, event):
         try:
@@ -628,6 +698,8 @@ class OperatorApplication:
         self.evidence_note = self.entry(form, 1, 'Measurement method / physical evidence reference', '')
         self.ttk.Label(page, text='Records never authorize output. Native Cleanflight commissioning and independent recovery remain separate gates. Unverified assumptions never pass physical readiness.').pack(fill='x')
         self.ttk.Button(page, text='Load measured production configuration', command=self.load_configuration).pack(anchor='w')
+        self.ttk.Button(page, text='Prepare stereo flight configuration from saved hardware (preview only; output stays disabled)',
+            command=lambda: self.call('prepare_physical_config', lambda result: self.notice.set(json.dumps(result)))).pack(anchor='w')
         self.parameter_tree = self.ttk.Treeview(page, columns=('value',), height=8)
         self.parameter_tree.heading('#0', text='Subsystem / existing parameter')
         self.parameter_tree.heading('value', text='Persisted measured value')
@@ -649,6 +721,10 @@ class OperatorApplication:
             self.show(self.configuration, result['text'])
             self.parameter_tree.delete(*self.parameter_tree.get_children())
             data = yaml.safe_load(result['text']) or {}
+            camera = data.get('uvc_stereo', {}).get('ros__parameters', {})
+            for field, parameter in (('left_camera_id', 'left_device'), ('right_camera_id', 'right_device'), ('width', 'width'), ('height', 'height'), ('fps', 'fps'), ('pixel_format', 'pixel_format')):
+                if parameter in camera:
+                    self.capture_values[field].set(str(camera[parameter]))
             for node, entry in data.items():
                 if isinstance(entry, dict) and isinstance(entry.get('ros__parameters'), dict):
                     self.parameter_tree.insert('', 'end', iid=node, text=node)
@@ -820,7 +896,7 @@ class OperatorApplication:
         entry = snapshot.get('observations', {}).get(topic, {})
         value = entry.get('value')
         generated = OperatorApplication.number(snapshot.get('remote_unix'))
-        delay = max(0., time.time()-generated) if generated is not None else 0.
+        delay = max(0., time.time()-generated-snapshot.get('_clock_offset_s', 0)) if generated is not None else 0.
         age = OperatorApplication.number(entry.get('age_s'))
         maximum = 2. if topic.startswith('flight_controller/') else 1.
         if topic == 'planning/trajectory' and isinstance(value, dict):
@@ -989,15 +1065,27 @@ class OperatorApplication:
                 self.callbacks.pop(reply.get('id'), None)
                 self.active_monitor_selection = None
                 self.notice.set(reply['error'])
+                if reply.get('id') == getattr(self, 'capture_request', None):
+                    self.last_capture.set('Capture rejected — '+reply['error'])
             else:
                 callback = self.callbacks.pop(reply.get('id'), None)
                 if callback:
                     callback(reply['result'])
+        if self.maintenance.state == 'failed' and self.maintenance.error != getattr(self, 'last_maintenance_error', None):
+            self.last_maintenance_error = self.maintenance.error
+            self.notice.set(self.maintenance.error)
+            self.callbacks.clear()
+            self.active_monitor_selection = None
+            if getattr(self, 'capture_request', None):
+                self.last_capture.set('Capture completion unavailable after maintenance disconnect; reconnect and inspect the persisted dataset before retrying')
         connected = now-self.connection.last_reply < .5
         status = self.connection.status if connected else {}
         drone = status.get('status', {})
         generated = self.number(self.maintenance.snapshot.get('remote_unix'))
-        fresh = now-self.maintenance.received < 1 and generated is not None and -.1 <= time.time()-generated < 1
+        # Calibrate host clock offset at the sole hello; keep both receipt and
+        # generation-age checks so delayed packets cannot revive stale displays.
+        fresh = (now-self.maintenance.received < 1 and generated is not None and
+                 -.1 <= time.time()-generated-self.maintenance.clock_offset < 1)
         snapshot = self.maintenance.snapshot if fresh else {}
         if connected and self.connection.started and self.operation_started is None:
             self.operation_started = now
@@ -1032,11 +1120,18 @@ class OperatorApplication:
                 'solve': snapshot.get('solve'), 'calibration': dataset.get('calibration'),
                 'maintenance': self.maintenance.error if not fresh else 'Current; host receipt timestamps are not exposure synchronization'})
         elif title == 'Diagnostics':
+            ground = self.observation(snapshot, 'diagnostics/ground') or self.observation(snapshot, 'perception/ground')
+            if ground:
+                self.ground_summary.set(f'Stereo ground: {ground["vertical_distance_m"]:.3f} m from body origin | variance {ground["variance_m2"]:.5f} m² | support {ground["inlier_fraction"]:.0%} | {ground["detail"]}')
+            else:
+                entry = snapshot.get('observations', {}).get('diagnostics/ground') or snapshot.get('observations', {}).get('perception/ground', {})
+                self.ground_summary.set('Stereo ground unavailable / stale: '+entry.get('reason', 'Inspect depth, ground visibility, IMU and mounting; aircraft height is not ground distance'))
             self.display_images(self.diagnostic_images, self.ordered_images(snapshot), snapshot.get('view', 'none'))
             if self.last_diagnostic_received != (self.maintenance.received, fresh):
                 self.draw_spatial(snapshot.get('observations', {}), generated_at=snapshot.get('remote_unix'))
                 self.last_diagnostic_received = self.maintenance.received, fresh
             self.show(self.diagnostic_text, {'latest_reference_measurement': self.depth_result,
+                'mount_reference': getattr(self, 'reference_result', None),
                 'resources': snapshot.get('resources', 'Unavailable/stale'),
                 'production': snapshot.get('observations', {'status': 'Unavailable/stale; connect maintenance'})})
         if self.connection.quitting and connected and status.get('safe_to_quit'):
@@ -1045,7 +1140,8 @@ class OperatorApplication:
     def draw_spatial(self, observations, canvas=None, generated_at=None):
         canvas = self.spatial_canvas if canvas is None else canvas
         canvas.delete('all')
-        data = {'observations': observations, 'remote_unix': generated_at}
+        data = {'observations': observations, 'remote_unix': generated_at,
+                '_clock_offset_s': self.maintenance.clock_offset}
         rejected_frames = []
         def in_map(topic):
             value = self.observation(data, topic)
@@ -1054,8 +1150,8 @@ class OperatorApplication:
                 rejected_frames.append(str(frame))
                 return {}
             return value
-        cloud, occupancy = in_map('perception/occupied_points'), in_map('mapping/occupied_voxels')
-        state, trajectory = in_map('perception/state_estimate'), in_map('planning/trajectory')
+        cloud, occupancy = in_map('perception/occupied_points') or in_map('diagnostics/occupied_points'), in_map('mapping/occupied_voxels')
+        state, trajectory = in_map('perception/state_estimate') or in_map('diagnostics/state_estimate'), in_map('planning/trajectory')
         position = self.vector(state.get('position')) if state.get('valid') is True else None
         origin = position[:2] if position is not None else [0, 0]
         width, height = max(1, canvas.winfo_width()), max(1, canvas.winfo_height())

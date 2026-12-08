@@ -13,7 +13,7 @@ find_package(nav_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(flight_interfaces REQUIRED)
-add_library(stereo_synchronizer src/stereo_synchronizer.cpp src/stereo_pipeline.cpp src/synthetic_scene.cpp src/state_estimator.cpp)
+add_library(stereo_synchronizer src/stereo_synchronizer.cpp src/stereo_pipeline.cpp src/synthetic_scene.cpp src/state_estimator.cpp src/ground_estimator.cpp)
 target_include_directories(stereo_synchronizer PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -37,10 +37,14 @@ if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_perception_diagnostics_ros test/test_perception_diagnostics_ros.py
     ENV "PERCEPTION_EXECUTABLE=$<TARGET_FILE:perception_node>" TIMEOUT 30)
+  ament_add_pytest_test(test_provisional_diagnostics_ros test/test_provisional_diagnostics_ros.py
+    ENV "PERCEPTION_EXECUTABLE=$<TARGET_FILE:perception_node>" TIMEOUT 45)
   ament_add_pytest_test(test_operator_bridge_ros test/test_operator_bridge_ros.py
     ENV "PERCEPTION_EXECUTABLE=$<TARGET_FILE:perception_node>" TIMEOUT 90)
   ament_add_gtest(test_state_fusion test/test_state_fusion.cpp)
   target_link_libraries(test_state_fusion stereo_synchronizer)
+  ament_add_gtest(test_ground_estimator test/test_ground_estimator.cpp)
+  target_link_libraries(test_ground_estimator stereo_synchronizer)
   ament_add_gtest(test_camera_devices test/test_camera_devices.cpp)
   target_include_directories(test_camera_devices PRIVATE include)
   ament_add_gtest(test_stereo_synchronizer test/test_stereo_synchronizer.cpp)

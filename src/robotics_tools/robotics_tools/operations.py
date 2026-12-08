@@ -39,6 +39,7 @@ EVIDENCE_FIELDS = {
     "controller_identity": "Read API, variant, firmware version, board ID and UID through the read-only inventory; compare with physical board markings.",
     "controller_compatibility": "Match installed firmware packets and channel/mode configuration to the native Cleanflight commissioning profile; an MSP ACK is not physical execution.",
     "range_sensor": "Identify the installed analog-to-digital acquisition path and measure voltage/distance/latency against references. Pi GPIO cannot directly measure analog voltage.",
+    "stereo_ground": "With output absent/inhibited, inspect the stereo ground plane, body-origin clearance, support, uncertainty and freshness. Verify against physical grounded observation; unavailable ground must inhibit grounded disarm/takeoff confirmation.",
     "battery_power": "Measure regulated supply under simultaneous camera/CPU load; validate aircraft VBAT scaling separately from UPS cell voltage.",
     "platform_health": "Observe CPU temperature, throttling/undervoltage flags, USB stability, memory and storage under representative workload; unavailable flags remain unverified.",
     "network_reliability": "Measure authenticated telemetry age and loss/reconnect behavior under representative Wi-Fi load with output inhibited.",
@@ -50,15 +51,20 @@ EVIDENCE_FIELDS = {
     "native_pi_runtime": "Retain native Ubuntu 24.04 ARM64 build revision and measured runtime diagnostics; AMD64/emulated tests do not establish Pi performance.",
 }
 
-MODES = ("development", "simulation", "diagnostics", "calibration", "bench", "commissioning", "physical")
+MODES = ("development", "simulation", "calibration", "diagnostics", "integrated", "bench", "commissioning", "controlled_testing", "physical", "autonomous")
+_PHYSICAL_FIELDS = tuple(key for key in EVIDENCE_FIELDS if key != "range_sensor")
 _MODE_FIELDS = {
     "development": (), "simulation": (),
     "calibration": ("camera_identity", "stereo_timing"),
-    "diagnostics": ("camera_identity", "stereo_calibration", "camera_mount", "depth_validation"),
+    "diagnostics": ("camera_identity", "stereo_calibration"),
+    "integrated": ("camera_identity", "stereo_calibration", "controller_identity"),
     "bench": ("camera_identity", "stereo_calibration", "camera_mount", "controller_identity", "controller_compatibility"),
-    "commissioning": tuple(EVIDENCE_FIELDS), "physical": tuple(EVIDENCE_FIELDS),
+    "commissioning": ("camera_identity", "stereo_calibration", "controller_identity"),
+    "controlled_testing": tuple(key for key in _PHYSICAL_FIELDS if key != "pointing_reference"),
+    "physical": _PHYSICAL_FIELDS, "autonomous": _PHYSICAL_FIELDS,
 }
 _LIVE = {
+    "diagnostic_state_isolated": ("perception", "Start calibrated diagnostics; its state, clouds and ground outputs must use diagnostics topics, without production state or actuator authority."),
     "telemetry_fresh": ("controller", "Inspect connected controller telemetry, firmware compatibility and message age."),
     "localization_valid": ("localization", "Check calibrated frames, state covariance, reference motion and update age."),
     "perception_valid": ("perception", "Check both cameras, texture, calibration compatibility, paired frame age and depth coverage."),
@@ -67,10 +73,13 @@ _LIVE = {
 }
 _LIVE_MODES = {
     "development": (), "simulation": (), "calibration": ("actuator_inhibited",),
-    "diagnostics": ("actuator_inhibited", "perception_valid"),
+    "diagnostics": ("diagnostic_state_isolated", "perception_valid"),
+    "integrated": ("diagnostic_state_isolated", "telemetry_fresh", "perception_valid"),
     "bench": ("actuator_inhibited", "telemetry_fresh"),
-    "commissioning": ("actuator_inhibited", "telemetry_fresh", "localization_valid", "perception_valid"),
+    "commissioning": ("actuator_inhibited", "telemetry_fresh"),
+    "controlled_testing": ("telemetry_fresh", "localization_valid", "perception_valid", "operator_authorized"),
     "physical": ("telemetry_fresh", "localization_valid", "perception_valid", "operator_authorized"),
+    "autonomous": ("telemetry_fresh", "localization_valid", "perception_valid", "operator_authorized"),
 }
 
 
@@ -179,6 +188,25 @@ class OperationsStore:
             _atomic_json(self.root / "evidence.json", data)
         return record
 
+    def preserve_configuration_evidence(self, previous, current, conditions):
+        """Rebind only unchanged capabilities; never change kind/value/observation time."""
+        if previous == current:
+            return
+        with self._lock:
+            data = self.evidence()
+            changed = False
+            for condition in conditions:
+                record = data['records'].get(condition)
+                if record and record.get('config_revision') == previous:
+                    record.setdefault('configuration_migrations', []).append({
+                        'previous': previous, 'current': current, 'at': _utc(),
+                        'reason': 'Relevant capability configuration unchanged'})
+                    record['configuration_migrations'] = record['configuration_migrations'][-20:]
+                    record['config_revision'] = current
+                    changed = True
+            if changed:
+                _atomic_json(self.root / 'evidence.json', data)
+
     def readiness(self, mode, observations=None, *, config_revision="", calibration_revision="",
                   now=None, observation_max_age_s=0.5, evidence_max_age_s=30 * 86400):
         if mode not in MODES:
@@ -243,7 +271,7 @@ class OperationsStore:
             check(condition, result, observation, age, subsystem, reason, action,
                   "configuration problem" if condition == "actuator_inhibited" else "outstanding physical verification")
 
-        if mode == "physical":
+        if mode in ("physical", "controlled_testing", "autonomous"):
             inhibited = observations.get("actuator_inhibited", {})
             is_inhibited = isinstance(inhibited, dict) and inhibited.get("value") is True
             check("physical_authorization", "BLOCKED" if is_inhibited else "UNVERIFIED",

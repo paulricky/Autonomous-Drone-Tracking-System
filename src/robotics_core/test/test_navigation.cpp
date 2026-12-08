@@ -135,3 +135,39 @@ TEST(PhysicalVisibility, VehicleEnvelopeCannotCrossTheFlightVolumeBoundary) {
   EXPECT_TRUE(safe.occupied({3.9, 2, 2}));
   EXPECT_FALSE(safe.occupied({2, 2, 2}));
 }
+
+TEST(VoxelMap, GroundContactIsExplicitAndNeverMakesGroundFreeForOrdinaryPlanning) {
+  VoxelMap map({-1, -1, -.5}, {1, 1, 1}, .1);
+  map.seed_verified_free({-.8, -.8, -.35}, {.8, .8, .8}, 1., 2.);
+  map.seed_support_plane({-.8, -.8, -.35}, {.8, .8, .8}, -.25, 1., 2.);
+  EXPECT_TRUE(map.occupied({0, 0, -.25}));
+  EXPECT_TRUE(map.inflated(.32, true).occupied({0, 0, 0}));
+  EXPECT_TRUE(map.ground_contact_corridor_clear({0, 0, 0}, {0, 0, .4}, .32, -.25, .025));
+  EXPECT_FALSE(map.ground_contact_corridor_clear({0, 0, 0}, {.1, 0, .4}, .32, -.25, .025));
+  auto unknown = map;
+  unknown.set({.1, 0, .1}, Occupancy::kUnknown);
+  EXPECT_FALSE(unknown.ground_contact_corridor_clear({0, 0, 0}, {0, 0, .4}, .32, -.25, .025));
+  auto obstacle = map;
+  obstacle.set({.1, 0, .1}, Occupancy::kOccupied);
+  EXPECT_FALSE(obstacle.ground_contact_corridor_clear({0, 0, 0}, {0, 0, .4}, .32, -.25, .025));
+  obstacle.set({.1, 0, .1},
+               Occupancy::kGround);  // A label away from the support plane cannot bypass collision.
+  EXPECT_FALSE(obstacle.ground_contact_corridor_clear({0, 0, 0}, {0, 0, .4}, .32, -.25, .025));
+  map.expire_observations(3.01, .2);
+  EXPECT_FALSE(map.ground_contact_corridor_clear({0, 0, 0}, {0, 0, .4}, .32, -.25, .025));
+}
+TEST(VoxelMap, NonGroundObstacleEndpointsWinInsideTheSameSupportVoxel) {
+  VoxelMap map({-1, -1, -.5}, {1, 1, 1}, .1, Occupancy::kFree);
+  map.integrate_cloud({0, 0, .2}, {{.2, 0, -.25}, {.2, 0, -.22}}, 1., 1., {1, 0});
+  map.seed_support_plane({-.8, -.8, -.35}, {.8, .8, .8}, -.25, 1., 2.);
+  VoxelMap::Index index{};
+  ASSERT_TRUE(map.world_to_index({.2, 0, -.25}, index));
+  EXPECT_EQ(map.at(index), Occupancy::kOccupied);
+  EXPECT_FALSE(map.ground_contact_corridor_clear({0, 0, 0}, {0, 0, .4}, .32, -.25, .025));
+  EXPECT_THROW(map.integrate_cloud({0, 0, .2}, {{.2, 0, -.25}}, 1., 1., {1, 0}),
+               std::invalid_argument);
+  EXPECT_THROW(map.seed_support_plane({-.8, -.8, 0}, {.8, .8, .8}, -.25, 1., 2.),
+               std::invalid_argument);
+  EXPECT_THROW(map.seed_support_plane({-.8, -.8, -.35}, {.8, .8, .8}, -.25, 1., 31.),
+               std::invalid_argument);
+}

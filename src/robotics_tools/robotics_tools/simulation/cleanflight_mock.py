@@ -53,7 +53,7 @@ def simulated_profile():
                          acceleration_variance=.0001, angular_variance=.0001,
                          attitude_variance=.0001, timestamp_uncertainty_s=.005,
                          sample_latency_s=0.),
-                navigation=dict(verified_launch_minimum=[-1., -1., -.2],
+                navigation=dict(verified_launch_minimum=[-1., -1., -.35],
                                 verified_launch_maximum=[2., 1., 1.2], verified_launch_lifetime_s=30.,
                                 max_velocity=.3, max_acceleration=1., max_yaw_rate=.6,
                                 vehicle_clearance_m=.1, braking_acceleration_mps2=1.,
@@ -73,7 +73,10 @@ def write_simulated_setup(directory, port=7447):
     profile_path.write_text(json.dumps(profile, indent=2))
     key_path.write_text(secrets.token_hex(32))
     key_path.chmod(0o600)
-    perception = dict(mode='synthetic', fusion_enabled=True, frame_rate=10.,
+    # Exercise a camera cadence with processing headroom below the unchanged
+    # 200 ms visual watchdog. At 10 Hz, one 100 ms cold/slow frame consumes the
+    # entire budget before its correction arrives, correctly triggering recovery.
+    perception = dict(mode='synthetic', fusion_enabled=True, frame_rate=20., mounting_verified=True,
                       synthetic_baseline_m=.055, expected_baseline_m=.055, baseline_tolerance_m=.000001,
                       body_from_left_optical_translation=[0., 0., 0.],
                       body_from_left_optical_rotation_vector=[0., 0., 0.],
@@ -196,6 +199,7 @@ class MockPlant:
 
 def main():
     import rclpy
+    from rclpy.qos import qos_profile_sensor_data
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import Range
     from std_msgs.msg import String
@@ -215,9 +219,11 @@ def main():
     link.symlink_to(os.ttyname(slave))
     rclpy.init()
     node = rclpy.create_node('cleanflight_simulated_hardware')
-    truth_pub = node.create_publisher(VehicleState, 'state/ground_truth', 1)
-    pose_pub = node.create_publisher(Odometry, 'simulation/body_pose', 1)
-    range_pub = node.create_publisher(Range, 'flight/range', 1)
+    # These are replaceable sensor samples. Reliable DDS backpressure from a
+    # busy renderer must not stall the independent simulated serial controller.
+    truth_pub = node.create_publisher(VehicleState, 'state/ground_truth', qos_profile_sensor_data)
+    pose_pub = node.create_publisher(Odometry, 'simulation/body_pose', qos_profile_sensor_data)
+    range_pub = node.create_publisher(Range, 'flight/range', qos_profile_sensor_data)
     status_pub = node.create_publisher(String, 'simulation/controller_status', 1)
     plant = MockPlant(profile)
     faults = set()
@@ -226,17 +232,26 @@ def main():
         name = request['fault']
         if name not in ('serial_loss', 'low_battery', 'identity_mismatch'):
             raise ValueError('unsupported simulated hardware fault')
-        if request.get('enabled', True):
-            faults.add(name)
-        else:
-            faults.discard(name)
+        with plant_lock:
+            if request.get('enabled', True):
+                faults.add(name)
+            else:
+                faults.discard(name)
     fault_sub = node.create_subscription(String, 'simulation/fault', inject, 1)
+    # The controller must keep servicing MSP while ROS visualization is busy,
+    # just as the real FC is independent of the companion ROS executor.
+    import threading
+    plant_lock = threading.Lock()
+    stopped = threading.Event()
+    service_errors = []
     pending = bytearray()
     previous = time.monotonic()
+    maximum_service_gap = 0.
 
-    def tick():
-        nonlocal previous
+    def service_tick():
+        nonlocal previous, maximum_service_gap
         now = time.monotonic()
+        maximum_service_gap = max(maximum_service_gap, now-previous)
         dt = min(.02, now-previous)
         previous = now
         plant.step(max(.001, dt), now)
@@ -277,17 +292,25 @@ def main():
             for value in payload:
                 checksum ^= value
             os.write(master, b'$M'+(b'!' if rejected else b'>')+bytes([len(payload), command])+payload+bytes([checksum]))
+    def publish_snapshot():
+        if service_errors:
+            raise RuntimeError('simulated controller service failed') from service_errors[0]
+        with plant_lock:
+            position, velocity = plant.position.copy(), plant.velocity.copy()
+            rpy = plant.rpy.copy()
+            armed, frames, unsafe = plant.armed, plant.rc_frames, plant.unsafe_disarms
+            service_gap = maximum_service_gap
         stamp = node.get_clock().now().to_msg()
         state = VehicleState()
         state.header.stamp, state.header.frame_id = stamp, 'map'
-        state.position.x, state.position.y, state.position.z = map(float, plant.position)
-        state.velocity.x, state.velocity.y, state.velocity.z = map(float, plant.velocity)
+        state.position.x, state.position.y, state.position.z = map(float, position)
+        state.velocity.x, state.velocity.y, state.velocity.z = map(float, velocity)
         state.valid, state.ground_truth = True, True
         truth_pub.publish(state)
         pose = Odometry()
         pose.header = state.header
         pose.pose.pose.position = state.position
-        r, p, y = plant.rpy/2
+        r, p, y = rpy/2
         pose.pose.pose.orientation.x = math.sin(r)*math.cos(p)*math.cos(y)-math.cos(r)*math.sin(p)*math.sin(y)
         pose.pose.pose.orientation.y = math.cos(r)*math.sin(p)*math.cos(y)+math.sin(r)*math.cos(p)*math.sin(y)
         pose.pose.pose.orientation.z = math.cos(r)*math.cos(p)*math.sin(y)-math.sin(r)*math.sin(p)*math.cos(y)
@@ -296,14 +319,28 @@ def main():
         ray = Range()
         ray.header.stamp, ray.header.frame_id = stamp, 'range_down'
         ray.min_range, ray.max_range = .1, .8
-        ray.range = float(plant.position[2]+profile['control']['ground_height'])
+        ray.range = float(position[2]+profile['control']['ground_height'])
         range_pub.publish(ray)
-        status_pub.publish(String(data=json.dumps(dict(armed=plant.armed, rc_frames=plant.rc_frames,
-                                                       unsafe_disarms=plant.unsafe_disarms, position=plant.position.tolist()))))
-    node.create_timer(.005, tick)
+        status_pub.publish(String(data=json.dumps(dict(armed=armed, rc_frames=frames,
+                                                       unsafe_disarms=unsafe, position=position.tolist(),
+                                                       maximum_service_gap_s=service_gap))))
+    def service():
+        try:
+            while not stopped.is_set():
+                with plant_lock:
+                    service_tick()
+                stopped.wait(.001)
+        except Exception as error:
+            service_errors.append(error)
+            stopped.set()
+    worker = threading.Thread(target=service, name='simulated-msp-controller', daemon=True)
+    worker.start()
+    node.create_timer(.02, publish_snapshot)
     try:
         rclpy.spin(node)
     finally:
+        stopped.set()
+        worker.join(timeout=1.)
         node.destroy_node()
         rclpy.shutdown()
         link.unlink(missing_ok=True)

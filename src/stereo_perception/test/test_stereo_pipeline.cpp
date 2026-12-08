@@ -253,3 +253,18 @@ TEST(VisualOdometry, ImageDerivedTranslationAndLoss) {
   auto lost = vo.update(blank, depth, 1.2);
   EXPECT_FALSE(lost.valid);
 }
+
+TEST(StateEstimator, ColdStartupRemainsInhibitedUntilAContiguousValidPair) {
+  StateEstimator estimator;
+  OdometryResult sample;
+  estimator.update(sample, 1.0);
+  sample.valid = true;
+  sample.inliers = 100;
+  sample.reprojection_error = .1;
+  EXPECT_EQ(estimator.update(sample, 1.7).quality, LocalizationQuality::initializing);
+  EXPECT_TRUE(estimator.update(sample, 1.8).usable(1.8));
+  sample.valid = false;
+  EXPECT_EQ(estimator.update(sample, 1.9).quality, LocalizationQuality::lost);
+  sample.valid = true;
+  EXPECT_EQ(estimator.update(sample, 2.0).quality, LocalizationQuality::lost);
+}

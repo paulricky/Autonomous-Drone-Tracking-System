@@ -61,6 +61,13 @@ class HardwareConfigTest(unittest.TestCase):
             camera["calibration_file"] = perception["calibration_file"] = calibration.name
             with self.assertRaisesRegex(ValueError, "mounting transform"):
                 self.check_config(cameras=True)
+            self.assertEqual(self.check_config(cameras=True, provisional_mounting=True), [])
+            self.assertEqual(self.check_config(cameras=True, telemetry=True, integrated=True, provisional_mounting=True), [])
+            for invalid in ([float('nan'), 0, 0], [], [True, 0, 0]):
+                perception['body_from_left_optical_translation'] = invalid
+                with self.assertRaisesRegex(ValueError, 'mounting parameter'):
+                    self.check_config(cameras=True, provisional_mounting=True)
+            perception['body_from_left_optical_translation'] = [.052, .030, .035]
             perception["mounting_verified"] = True
             self.assertEqual(self.check_config(cameras=True, telemetry=True, integrated=True), [])
             controller["hardware_output_enabled"] = True
@@ -71,10 +78,9 @@ class HardwareConfigTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "emergency stop active"):
                 self.check_config(cameras=True, telemetry=True, integrated=True)
 
-    def test_integrated_bringup_requires_identity_and_closed_output(self):
+    def test_read_only_integrated_bringup_can_discover_identity_with_closed_output(self):
         controller = self.config["msp_telemetry"]["ros__parameters"]
-        with self.assertRaisesRegex(ValueError, "firmware identity"):
-            self.check_config(integrated=True)
+        self.assertEqual(self.check_config(integrated=True), [])
         controller.update(controller_board="bench inventory", firmware_family="bench inventory",
                           firmware_version="bench inventory")
         self.assertEqual(self.check_config(integrated=True), [])

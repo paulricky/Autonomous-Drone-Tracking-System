@@ -366,3 +366,16 @@ def test_round_trip_measurement_uses_authenticated_replies_and_expires():
         server.close()
         connection.close()
         thread.join(timeout=1)
+
+
+def test_live_diagnostic_text_updates_preserve_the_operator_scroll_position(dashboard):
+    app = dashboard
+    app.fixture.select(3)
+    before = '\n'.join(f'Observation {i}: current' for i in range(300))
+    app.show(app.diagnostic_text, before)
+    app.root.update_idletasks()
+    app.diagnostic_text.yview_moveto(.6)
+    top = app.diagnostic_text.index('@0,0')
+    app.show(app.diagnostic_text, before.replace('current', 'updated'))
+    app.root.update_idletasks()
+    assert app.diagnostic_text.index('@0,0') == top

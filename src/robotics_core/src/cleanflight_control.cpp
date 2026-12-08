@@ -55,7 +55,7 @@ bool CleanflightConfig::validate(std::string* reason) const {
       return fail("missing measured control/envelope parameter");
   if (max_tilt >= .8 || state_max_age > .25 || feedback_max_age > .25 || command_max_age > .25 ||
       !std::isfinite(yaw_damping) || yaw_damping < 0 || battery_min >= battery_max ||
-      ground_height < .1 || ground_height > .8 || ground_tolerance >= ground_height ||
+      ground_height <= .02 || ground_height > 4 || ground_tolerance >= ground_height ||
       ground_dwell < .5 || arm_aux < 4 || arm_aux > 7 || angle_aux < 4 || angle_aux > 7 ||
       arm_aux == angle_aux || arm_on == arm_off || arm_on < 900 || arm_on > 2100 || arm_off < 900 ||
       arm_off > 2100 || angle_on < 900 || angle_on > 2100 || idle_throttle < 900 ||
@@ -424,6 +424,22 @@ FlightControlOutput CleanflightControl::update(double now, const FlightObservati
                           !recovery_latched_;
   out.emergency = recovery_latched_;
   out.detail = detail_;
+  if (!out.ready && !recovery_latched_ && !flying(phase_) && phase_ != FlightPhase::Fault) {
+    if (!health)
+      out.detail =
+          "health gate: inspect fresh localization/covariance, controller identity/settings, "
+          "telemetry and power";
+    else if (!ground)
+      out.detail =
+          "ground gate: require valid fresh ground observation, zero-origin stationary state and "
+          "contact dwell";
+    else if (!fresh(now, clearance_stamp_, config_.state_max_age))
+      out.detail =
+          "clearance stale/unavailable: inspect current perception map and verified launch/turn "
+          "volume";
+    else if (!takeoff_clear_ || !rotation_clear_)
+      out.detail = "clearance gate: launch or turning volume is not verified clear";
+  }
   out.safe_to_shutdown = health && ground && !f.armed &&
                          (phase_ == FlightPhase::Disarmed || phase_ == FlightPhase::ShutdownReady);
   return out;

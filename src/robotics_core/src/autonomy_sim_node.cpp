@@ -21,6 +21,7 @@
 
 #include "flight_interfaces/action/navigate_to_pose.hpp"
 #include "flight_interfaces/msg/control_command.hpp"
+#include "flight_interfaces/msg/ground_observation.hpp"
 #include "flight_interfaces/msg/planner_status.hpp"
 #include "flight_interfaces/msg/timed_trajectory.hpp"
 #include "flight_interfaces/msg/vehicle_state.hpp"
@@ -210,6 +211,16 @@ class AutonomyNode final : public rclcpp::Node {
     const auto verified_hi = declare_parameter("verified_launch_maximum", std::vector<double>{});
     [[maybe_unused]] const double verified_lifetime =
         declare_parameter("verified_launch_lifetime_s", 0.);
+    ground_contact_reference_ = declare_parameter("ground_contact_clearance_m", 0.);
+    ground_contact_tolerance_ = declare_parameter("ground_contact_tolerance_m", 0.);
+    ground_contact_max_variance_ = declare_parameter("ground_contact_max_variance_m2", .01);
+    if (!std::isfinite(ground_contact_reference_) || ground_contact_reference_ < 0 ||
+        !std::isfinite(ground_contact_tolerance_) || ground_contact_tolerance_ < 0 ||
+        !std::isfinite(ground_contact_max_variance_) || ground_contact_max_variance_ <= 0 ||
+        (ground_contact_reference_ > 0 && (ground_contact_tolerance_ <= 0 ||
+                                           ground_contact_tolerance_ >= ground_contact_reference_)))
+      throw std::invalid_argument(
+          "invalid commissioned ground-contact geometry/uncertainty bounds");
 #ifdef ROBOTICS_PHYSICAL
     if (!forward_only_ || max_yaw_rate_ <= 0 || heading_tolerance_ <= 0 || stop_speed_ <= 0 ||
         max_jerk_ <= 0 || latency_ <= 0 || localization_margin_ <= 0 || takeoff_height_ <= 0 ||
@@ -300,6 +311,9 @@ class AutonomyNode final : public rclcpp::Node {
     map_.seed_verified_free({verified_lo[0], verified_lo[1], verified_lo[2]},
                             {verified_hi[0], verified_hi[1], verified_hi[2]}, now().seconds(),
                             verified_lifetime);
+    verified_contact_lo_ = {verified_lo[0], verified_lo[1], verified_lo[2]};
+    verified_contact_hi_ = {verified_hi[0], verified_hi[1], verified_hi[2]};
+    verified_contact_until_ = now().seconds() + verified_lifetime;
 #endif
     occupancy_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("mapping/occupied_voxels",
                                                                      rclcpp::SensorDataQoS());
@@ -329,6 +343,23 @@ class AutonomyNode final : public rclcpp::Node {
         get_parameter("state_topic").as_string(), rclcpp::SensorDataQoS(),
         [this](flight_interfaces::msg::VehicleState::SharedPtr m) { on_state(*m); });
     if (use_perception_map_) {
+      ground_sub_ = create_subscription<flight_interfaces::msg::GroundObservation>(
+          "perception/ground", rclcpp::SensorDataQoS().keep_last(1),
+          [this](flight_interfaces::msg::GroundObservation::SharedPtr m) {
+            std::lock_guard<std::mutex> lock(mu_);
+            ground_stamp_ = rclcpp::Time(m->header.stamp).seconds();
+            ground_distance_ = m->vertical_distance_m;
+            ground_valid_ =
+                m->valid && m->attitude_valid && m->mounting_verified &&
+                m->header.frame_id == "base_link" && std::isfinite(m->normal.x) &&
+                std::isfinite(m->normal.y) && std::isfinite(m->normal.z) && m->normal.z >= .985 &&
+                std::abs(m->normal.x * m->normal.x + m->normal.y * m->normal.y +
+                         m->normal.z * m->normal.z - 1) < 1e-5 &&
+                std::isfinite(m->variance_m2) && m->variance_m2 > 0 &&
+                m->variance_m2 <= ground_contact_max_variance_ && std::isfinite(ground_distance_) &&
+                ground_distance_ > 0 && m->samples >= 60 && std::isfinite(m->inlier_fraction) &&
+                m->inlier_fraction >= .6;
+          });
       tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
       tf_listener_ = std::make_unique<tf2_ros::TransformListener>(*tf_buffer_);
       cloud_ = create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -369,6 +400,14 @@ class AutonomyNode final : public rclcpp::Node {
   }
 
  private:
+  bool ground_support_current(const nav::PlanningState& state, double t) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return ground_contact_reference_ > 0 && ground_contact_tolerance_ > 0 && ground_valid_ &&
+           ground_stamp_ <= t && t - ground_stamp_ <= .25 &&
+           std::abs(state.stamp - ground_stamp_) <= .15 &&
+           std::abs(state.position[2] - ground_distance_ + ground_contact_reference_) <=
+               ground_contact_tolerance_;
+  }
   void publish_clearance() {
     const double t = now().seconds();
     if (t - last_clearance_calculation_ < .1) {
@@ -386,28 +425,48 @@ class AutonomyNode final : public rclcpp::Node {
       std::lock_guard<std::mutex> lock(mu_);
       s = state_;
     }
+    const bool support_current = ground_support_current(s, t);
     if (state_valid_ && t - s.stamp <= .15 && map_updates_ >= 3 &&
         t - last_map_stamp_ <= get_parameter("map_observation_lifetime_s").as_double()) {
       std::lock_guard<std::mutex> lock(map_mu_);
-      auto envelope =
-          map_.inflated(get_parameter("vehicle_clearance_m").as_double() + localization_margin_ +
-                            get_parameter("max_velocity").as_double() * .1,
-                        true);
-      rotation = !envelope.occupied(s.position);
-      auto top = s.position;
-      top[2] = takeoff_height_;
-      auto floor = s.position;
-      floor[2] = 0;
-      takeoff =
-          rotation && !envelope.segment_occupied(s.position, top, map_.resolution() * .2, true);
-      landing =
-          rotation && !envelope.segment_occupied(s.position, floor, map_.resolution() * .2, true);
+      if (support_current) {
+        const double radius = get_parameter("vehicle_clearance_m").as_double() +
+                              localization_margin_ + get_parameter("max_velocity").as_double() * .1;
+        auto top = s.position, floor = s.position;
+        top[2] = takeoff_height_;
+        floor[2] = 0;
+        rotation = map_.ground_contact_corridor_clear(
+            s.position, s.position, radius, -ground_contact_reference_, ground_contact_tolerance_);
+        takeoff = rotation && map_.ground_contact_corridor_clear(s.position, top, radius,
+                                                                 -ground_contact_reference_,
+                                                                 ground_contact_tolerance_);
+        landing = rotation && map_.ground_contact_corridor_clear(s.position, floor, radius,
+                                                                 -ground_contact_reference_,
+                                                                 ground_contact_tolerance_);
+      } else {
+        auto envelope =
+            map_.inflated(get_parameter("vehicle_clearance_m").as_double() + localization_margin_ +
+                              get_parameter("max_velocity").as_double() * .1,
+                          true);
+        rotation = !envelope.occupied(s.position);
+        auto top = s.position;
+        top[2] = takeoff_height_;
+        auto floor = s.position;
+        floor[2] = 0;
+        takeoff =
+            rotation && !envelope.segment_occupied(s.position, top, map_.resolution() * .2, true);
+        landing =
+            rotation && !envelope.segment_occupied(s.position, floor, map_.resolution() * .2, true);
+      }
     }
     std_msgs::msg::String m;
-    m.data =
-        nlohmann::json{
-            {"stamp", t}, {"takeoff", takeoff}, {"landing", landing}, {"rotation", rotation}}
-            .dump();
+    m.data = nlohmann::json{{"stamp", t},
+                            {"takeoff", takeoff},
+                            {"landing", landing},
+                            {"rotation", rotation},
+                            {"ground_contact_surface_current", support_current},
+                            {"ground_contact_volume_seeded", ground_seeded_}}
+                 .dump();
     cached_clearance_ = m.data;
     clearance_pub_->publish(m);
   }
@@ -457,10 +516,12 @@ class AutonomyNode final : public rclcpp::Node {
     if (m.header.frame_id != "map" || stamp <= last_map_stamp_ || stamp > now().seconds() ||
         now().seconds() - stamp > .5)
       return;
+    nav::PlanningState map_state;
     {
       std::lock_guard<std::mutex> l(mu_);
       if (!state_valid_ || now().seconds() - state_.stamp > .5)
         return;
+      map_state = state_;
     }
     nav::Vec3 sensor_origin;
     try {
@@ -471,15 +532,28 @@ class AutonomyNode final : public rclcpp::Node {
     } catch (const tf2::TransformException&) {
       return;  // No ray clearing without a timestamp-aligned sensor origin.
     }
+    const bool support_current = ground_support_current(map_state, now().seconds());
     std::lock_guard<std::mutex> map_lock(map_mu_);
     const auto begin = std::chrono::steady_clock::now();
     try {
       std::vector<nav::Vec3> points;
+      std::vector<std::uint8_t> ground_labels;
+      std::unique_ptr<sensor_msgs::PointCloud2ConstIterator<float>> support;
+      for (const auto& field : m.fields)
+        if (field.name == "ground" && field.datatype == sensor_msgs::msg::PointField::FLOAT32 &&
+            field.count == 1)
+          support = std::make_unique<sensor_msgs::PointCloud2ConstIterator<float>>(m, "ground");
       sensor_msgs::PointCloud2ConstIterator<float> x(m, "x"), y(m, "y"), z(m, "z");
       for (; x != x.end(); ++x, ++y, ++z) {
         nav::Vec3 p{*x, *y, *z};
-        if (nav::finite(p))
+        if (nav::finite(p)) {
           points.push_back(p);
+          ground_labels.push_back(support && support_current && **support == 1.f &&
+                                  std::abs(p[2] + ground_contact_reference_) <=
+                                      ground_contact_tolerance_ + .025);
+        }
+        if (support)
+          ++(*support);
       }
       if (points.empty())
         return;
@@ -488,7 +562,18 @@ class AutonomyNode final : public rclcpp::Node {
       map_.expire_observations(rclcpp::Time(m.header.stamp).seconds(),
                                get_parameter("map_observation_lifetime_s").as_double());
 #endif
-      map_.integrate_cloud(sensor_origin, points, 8, rclcpp::Time(m.header.stamp).seconds());
+      map_.integrate_cloud(sensor_origin, points, 8, rclcpp::Time(m.header.stamp).seconds(),
+                           ground_labels);
+      const double observation_time = rclcpp::Time(m.header.stamp).seconds();
+      const double remaining = verified_contact_until_ - observation_time;
+      if (!ground_seeded_ && support_current && remaining > 0 &&
+          verified_contact_lo_[2] <= -ground_contact_reference_ &&
+          verified_contact_hi_[2] >= -ground_contact_reference_) {
+        map_.seed_support_plane(verified_contact_lo_, verified_contact_hi_,
+                                -ground_contact_reference_, observation_time,
+                                std::min(30., remaining));
+        ground_seeded_ = true;
+      }
       ++map_updates_;
       map_changed_ = true;
       last_map_stamp_ = rclcpp::Time(m.header.stamp).seconds();
@@ -1149,6 +1234,11 @@ class AutonomyNode final : public rclcpp::Node {
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr clearance_pub_;
   double last_clearance_calculation_{};
   std::string cached_clearance_;
+  double ground_contact_reference_{}, ground_contact_tolerance_{}, ground_contact_max_variance_{};
+  double ground_stamp_{}, ground_distance_{}, verified_contact_until_{};
+  nav::Vec3 verified_contact_lo_{}, verified_contact_hi_{};
+  bool ground_valid_{}, ground_seeded_{};
+  rclcpp::Subscription<flight_interfaces::msg::GroundObservation>::SharedPtr ground_sub_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> tf_listener_;

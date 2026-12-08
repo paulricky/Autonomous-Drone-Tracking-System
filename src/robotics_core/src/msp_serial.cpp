@@ -73,6 +73,8 @@ bool SerialControl::read_only_command(std::uint8_t c) {
     case kFeature:
     case kRxMap:
     case 34:
+    case 32:   // Cleanflight 2.4 battery source/configuration (read only).
+    case 131:  // Cleanflight 2.4 motor bounds replacing retired MSP_MISC.
     case 44:
     case 59:
     case 75:

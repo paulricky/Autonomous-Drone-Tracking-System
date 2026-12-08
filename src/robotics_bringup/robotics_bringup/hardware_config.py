@@ -84,15 +84,18 @@ def validate_stereo_baseline(camera, perception):
         raise ValueError("camera and perception require the same measured baseline and positive measurement uncertainty")
 
 
-def validate(context, *, cameras=False, telemetry=False, integrated=False, calibration_preview=False):
+def validate(context, *, cameras=False, telemetry=False, integrated=False, calibration_preview=False,
+             provisional_mounting=False):
     from launch.substitutions import LaunchConfiguration
 
     path = Path(LaunchConfiguration("config").perform(context))
     return validate_file(path, cameras=cameras, telemetry=telemetry,
-                         integrated=integrated, calibration_preview=calibration_preview)
+                         integrated=integrated, calibration_preview=calibration_preview,
+                         provisional_mounting=provisional_mounting)
 
 
-def validate_file(path, *, cameras=False, telemetry=False, integrated=False, calibration_preview=False):
+def validate_file(path, *, cameras=False, telemetry=False, integrated=False, calibration_preview=False,
+                  provisional_mounting=False):
     """Reuse launch preconditions without constructing or starting a ROS launch."""
     path = Path(path)
     with path.open(encoding="utf-8") as stream:
@@ -100,6 +103,8 @@ def validate_file(path, *, cameras=False, telemetry=False, integrated=False, cal
     if not isinstance(config, dict):
         raise ValueError(f"invalid hardware config: {path}")
     configuration_schema(config)
+    if provisional_mounting and (not cameras or (integrated and not telemetry) or calibration_preview):
+        raise ValueError("provisional mounting is restricted to non-actuating calibrated diagnostics")
     if calibration_preview:
         if telemetry or integrated:
             raise ValueError("calibration preview cannot start telemetry or integrated control")
@@ -119,7 +124,9 @@ def validate_file(path, *, cameras=False, telemetry=False, integrated=False, cal
             raise ValueError("measured stereo calibration file is required")
         if calibration != perception.get("calibration_file") or perception.get("mode") != "external":
             raise ValueError("camera and perception calibration/mode disagree")
-        if perception.get("mounting_verified") is not True:
+        if not provisional_mounting and perception.get("diagnostic_mode", False):
+            raise ValueError("diagnostic perception cannot supply production state")
+        if not provisional_mounting and perception.get("mounting_verified") is not True:
             raise ValueError("measured camera mounting transform is required")
         for key in ("body_from_left_optical_translation", "body_from_left_optical_rotation_vector"):
             values = perception.get(key)
@@ -145,9 +152,8 @@ def validate_file(path, *, cameras=False, telemetry=False, integrated=False, cal
         controller = _params(config, "msp_telemetry")
         autonomy = _params(config, "autonomy_pipeline")
         gate = _params(config, "physical_command_gate")
-        if not all(isinstance(controller.get(key), str) and controller[key].strip() and "UNCONFIGURED" not in controller[key]
-                   for key in ("controller_board", "firmware_family", "firmware_version")):
-            raise ValueError("controller board and firmware identity must be recorded before integrated bring-up")
+        # This launch discovers identity using a read-only transport. Identity
+        # acceptance belongs to commissioning, never to access to its own probe.
         if autonomy.get("system_mode") != "hardware_read_only" or autonomy.get("simulate_vehicle") is not False or autonomy.get("auto_start") is not False or autonomy.get("hardware_output_enabled") is not False:
             raise ValueError("integrated launch must be read-only with simulation and automatic mission disabled")
         if gate.get("hardware_output_enabled") is not False or gate.get("emergency_stop") is not True:

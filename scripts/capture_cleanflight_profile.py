@@ -14,7 +14,7 @@ import stat
 import termios
 import time
 
-COMMANDS = (1, 2, 3, 4, 34, 36, 44, 59, 64, 75, 77, 111, 114, 119, 125, 160)
+COMMANDS = (1, 2, 3, 4, 32, 34, 36, 44, 59, 64, 75, 77, 111, 114, 119, 125, 131, 160)
 
 
 def query(fd, command):
@@ -70,17 +70,27 @@ def main():
         settings = termios.tcgetattr(fd)
         settings[4] = settings[5] = getattr(termios, f'B{args.baud}')
         termios.tcsetattr(fd, termios.TCSANOW, settings)
-        packets = {str(command): query(fd, command) for command in COMMANDS}
+        packets, unavailable = {}, {}
+        for command in COMMANDS:
+            try:
+                packets[str(command)] = query(fd, command)
+            except (ValueError, TimeoutError) as error:
+                # Inventory remains useful on firmware with deprecated queries.
+                # Missing packets never become accepted commissioning evidence.
+                unavailable[str(command)] = str(error)
     finally:
         os.close(fd)
     draft = dict(schema=1, firmware_family='Cleanflight', controller_board='SPRACINGF3_ACRO',
                  simulated=False, serial_identity=str(device),
                  inventory=dict(major=os.major(original.st_rdev), minor=os.minor(original.st_rdev),
                                 captured_unix=time.time(), actuator_commands_sent=False),
-                 expected_packets=packets, evidence={}, control={}, imu={}, navigation={})
+                 expected_packets=packets, unavailable_packets=unavailable,
+                 evidence={}, control={}, imu={}, navigation={})
     with args.output.open('x') as output:
         json.dump(draft, output, indent=2)
     print(f'Read-only inventory saved to {args.output}; draft is intentionally not flight-ready')
+    if unavailable:
+        print('Unsupported/unavailable queries: '+', '.join(unavailable))
 
 
 if __name__ == '__main__':

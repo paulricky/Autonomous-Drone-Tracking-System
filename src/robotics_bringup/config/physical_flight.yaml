@@ -6,11 +6,11 @@ uvc_stereo:
     calibration_file: /var/lib/robotics/calibration/stereo_UNCONFIGURED.yaml
     width: 640
     height: 480
-    fps: 20.0
+    fps: 100.0
     timestamp_policy: host_monotonic_receipt_ros_mapped
     left_frame_id: left_camera_optical_frame
     right_frame_id: right_camera_optical_frame
-    pixel_format: ''
+    pixel_format: MJPG
     exposure: -1.0
     gain: -1.0
     expected_baseline_m: 0.0565  # historical reference; remeasure before commissioning
@@ -106,15 +106,8 @@ cleanflight_adapter:
     commissioning_file: /var/lib/robotics/config/cleanflight_commissioning.json
     hardware_output_enabled: false
     simulation_mode: false
-range_sensor:
-  ros__parameters:
-    source: unavailable
-    device: ''
-    adc_scale_v_per_count: 0.0
-    sample_latency_s: 0.0
-    downward_mount_verified: false
-    voltage_v: []
-    distance_m: []
+    ground_source: stereo
+    ground_max_variance_m2: 0.01 # Acceptance threshold; verify with live ground diagnostics.
 onboard_health:
   ros__parameters:
     simulation_mode: false

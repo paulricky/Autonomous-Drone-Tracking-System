@@ -12,6 +12,7 @@
 #include <string>
 
 #include "flight_interfaces/msg/control_command.hpp"
+#include "flight_interfaces/msg/ground_observation.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "robotics_core/cleanflight_control.hpp"
@@ -37,6 +38,12 @@ class CleanflightAdapter final : public rclcpp::Node {
     const int baud = declare_parameter("baud_rate", 115200);
     output_enabled_ = declare_parameter("hardware_output_enabled", false);
     simulation_ = declare_parameter("simulation_mode", false);
+    ground_source_ = declare_parameter("ground_source", "range");
+    ground_max_variance_ = declare_parameter("ground_max_variance_m2", .01);
+    if ((ground_source_ != "range" && ground_source_ != "stereo") ||
+        !std::isfinite(ground_max_variance_) || ground_max_variance_ <= 0)
+      throw std::invalid_argument(
+          "select a supported ground source and positive uncertainty limit");
     std::ifstream file(profile_path);
     if (!file)
       throw std::invalid_argument("measured Cleanflight commissioning file required");
@@ -90,18 +97,37 @@ class CleanflightAdapter final : public rclcpp::Node {
     odometry_ = create_subscription<nav_msgs::msg::Odometry>(
         "flight/odometry", rclcpp::SensorDataQoS().keep_last(2),
         [this](nav_msgs::msg::Odometry::SharedPtr m) { observe(*m); });
-    range_ = create_subscription<sensor_msgs::msg::Range>(
-        "flight/range", rclcpp::SensorDataQoS().keep_last(2),
-        [this](sensor_msgs::msg::Range::SharedPtr m) {
-          const double age = now().seconds() - rclcpp::Time(m->header.stamp).seconds();
-          if (m->header.frame_id != "range_down" || age < 0 ||
-              age > profile_.control.state_max_age || !std::isfinite(m->range) ||
-              m->range < m->min_range || m->range > m->max_range)
-            return;
-          observation_.range = m->range;
-          observation_.range_stamp = steady() - age;
-          observation_.range_valid = true;
-        });
+    if (ground_source_ == "range")
+      range_ = create_subscription<sensor_msgs::msg::Range>(
+          "flight/range", rclcpp::SensorDataQoS().keep_last(2),
+          [this](sensor_msgs::msg::Range::SharedPtr m) {
+            const double age = now().seconds() - rclcpp::Time(m->header.stamp).seconds();
+            if (m->header.frame_id != "range_down" || age < 0 ||
+                age > profile_.control.state_max_age || !std::isfinite(m->range) ||
+                m->range < m->min_range || m->range > m->max_range)
+              return;
+            observation_.range = m->range;
+            observation_.range_stamp = steady() - age;
+            observation_.range_valid = true;
+          });
+    if (ground_source_ == "stereo")
+      ground_ = create_subscription<flight_interfaces::msg::GroundObservation>(
+          "perception/ground", rclcpp::SensorDataQoS().keep_last(2),
+          [this](flight_interfaces::msg::GroundObservation::SharedPtr m) {
+            const double age = now().seconds() - rclcpp::Time(m->header.stamp).seconds();
+            observation_.range_valid =
+                m->valid && m->attitude_valid && m->mounting_verified &&
+                m->header.frame_id == "base_link" && std::isfinite(age) && age >= 0 &&
+                age <= profile_.control.state_max_age && std::isfinite(m->vertical_distance_m) &&
+                m->vertical_distance_m > .02 && m->vertical_distance_m <= 4 &&
+                std::isfinite(m->variance_m2) && m->variance_m2 > 0 &&
+                m->variance_m2 <= ground_max_variance_ && std::isfinite(m->inlier_fraction) &&
+                m->inlier_fraction >= .6 && m->inlier_fraction <= 1 && m->samples >= 60;
+            if (observation_.range_valid) {
+              observation_.range = m->vertical_distance_m;
+              observation_.range_stamp = steady() - age;
+            }
+          });
     acceleration_ = create_subscription<flight_interfaces::msg::ControlCommand>(
         "control/acceleration", rclcpp::QoS(1).best_effort(),
         [this](flight_interfaces::msg::ControlCommand::SharedPtr m) {
@@ -148,7 +174,10 @@ class CleanflightAdapter final : public rclcpp::Node {
           } catch (const std::exception&) {
           }
         });
-    timer_ = create_wall_timer(5ms, [this] { tick(); });
+    // Service serial replies independently of the 200 Hz control step. A 5 ms
+    // request/reply polling quantum cannot sustain both 50 Hz IMU/attitude plus
+    // status/configuration traffic and produces artificial IMU timestamp gaps.
+    timer_ = create_wall_timer(1ms, [this] { tick(); });
   }
 
  private:
@@ -213,13 +242,14 @@ class CleanflightAdapter final : public rclcpp::Node {
       else
         verified_[p.command] = t;
     }
-    if (auto status = msp::decode_status(p)) {
+    if (auto status = msp::decode_status(p, profile_.expected_packets.at(1)[2] == 39)) {
       modes_ = status->mode_flags;
       feedback_.stamp = t;
       feedback_.connected = true;
       feedback_.armed = mode(0);
       feedback_.angle_mode = mode(1);
       feedback_.failsafe = mode(27);
+      arming_disable_flags_ = status->arming_disable_flags;
     }
     if (auto attitude = msp::decode_attitude(p)) {
       attitude_ = *attitude;
@@ -236,6 +266,9 @@ class CleanflightAdapter final : public rclcpp::Node {
     if (t - attitude_time_ > profile_.control.feedback_max_age || configuration_fault_ ||
         verified_.size() != profile_.expected_packets.size())
       return;
+    if (last_imu_publish_ > 0)
+      maximum_imu_interval_ = std::max(maximum_imu_interval_, t - last_imu_publish_);
+    last_imu_publish_ = t;
     sensor_msgs::msg::Imu m;
     m.header.stamp = now() - rclcpp::Duration::from_seconds(profile_.sample_latency);
     m.header.frame_id = "base_link";
@@ -293,18 +326,29 @@ class CleanflightAdapter final : public rclcpp::Node {
       pending_ = -1;
     }
     if (link_->connected() && pending_ < 0) {
-      // Earliest deadline among due queries. Configuration refresh must not
-      // create a burst that starves the 50 Hz attitude/IMU feedback stream.
-      Query* due = nullptr;
-      for (auto& query : queries_)
-        if (query.next <= t && (!due || query.next + query.period < due->next + due->period))
-          due = &query;
+      // Configuration inventories are lower priority than live telemetry.
+      // Their old absolute deadlines must never cause a refresh burst to
+      // withhold IMU samples. A genuinely overloaded bus still fails the
+      // existing configuration-freshness gate rather than relaxing it.
+      Query* live_due = nullptr;
+      Query* inventory_due = nullptr;
+      for (auto& query : queries_) {
+        if (query.next > t)
+          continue;
+        auto*& candidate = query.period <= .1 ? live_due : inventory_due;
+        if (!candidate || query.next < candidate->next)
+          candidate = &query;
+      }
+      Query* due = live_due ? live_due : inventory_due;
       if (due && link_->query(due->command)) {
         pending_ = due->command;
         pending_time_ = t;
         due->next = t + due->period;
       }
     }
+    if (t - last_control_step_ < .005)
+      return;
+    last_control_step_ = t;
     feedback_.connected =
         link_->connected() && t - feedback_.stamp < profile_.control.feedback_max_age;
     feedback_.identity_verified =
@@ -352,7 +396,7 @@ class CleanflightAdapter final : public rclcpp::Node {
         {"armed", feedback_.armed},
         {"arm_feedback_source", "MSP_STATUS ARM flag via MSP_BOXIDS"},
         {"ground", result.ground},
-        {"ground_source", "commissioned range+state+stationary dwell estimate"},
+        {"ground_source", ground_source_ + "+state+stationary dwell estimate"},
         {"ground_physically_verified", false},
         {"airborne", result.airborne},
         {"navigation_active", result.navigation_active},
@@ -374,7 +418,17 @@ class CleanflightAdapter final : public rclcpp::Node {
         {"rpy", observation_.rpy},
         {"position_variance", observation_.position_variance},
         {"attitude_variance", observation_.attitude_variance},
-        {"range_m", observation_.range},
+        {"range_m",
+         observation_.range_valid && t - observation_.range_stamp <= profile_.control.state_max_age
+             ? flight::Json(observation_.range)
+             : flight::Json(nullptr)},
+        {"ground_observation_valid",
+         observation_.range_valid &&
+             t - observation_.range_stamp <= profile_.control.state_max_age},
+        {"controller_arming_disable_flags", arming_disable_flags_},
+        {"imu_age_s",
+         last_imu_publish_ > 0 ? flight::Json(t - last_imu_publish_) : flight::Json(nullptr)},
+        {"maximum_imu_interval_s", maximum_imu_interval_},
         {"range_age_s", t - observation_.range_stamp},
         {"last_transport_ack_age_s", ack_time_ > 0 ? t - ack_time_ : -1},
         {"blocked_reasons", result.ready ? "" : result.detail}};
@@ -409,6 +463,11 @@ class CleanflightAdapter final : public rclcpp::Node {
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr authorization_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odometry_;
   rclcpp::Subscription<sensor_msgs::msg::Range>::SharedPtr range_;
+  rclcpp::Subscription<flight_interfaces::msg::GroundObservation>::SharedPtr ground_;
+  std::string ground_source_;
+  double ground_max_variance_{};
+  std::uint32_t arming_disable_flags_{};
+  double last_control_step_{}, last_imu_publish_{}, maximum_imu_interval_{};
   rclcpp::Subscription<flight_interfaces::msg::ControlCommand>::SharedPtr acceleration_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

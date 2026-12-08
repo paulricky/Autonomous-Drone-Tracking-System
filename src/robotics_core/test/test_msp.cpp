@@ -2,6 +2,21 @@
 
 #include "robotics_core/msp.hpp"
 
+TEST(Msp, InstalledStatusExtensionRequiresAnExplicitSupportedFirmwareLayout) {
+  using namespace robotics::msp;
+  Packet packet{kStatus, std::vector<std::uint8_t>(21, 0), false};
+  packet.payload[16] = 24;
+  packet.payload[17] = 8;
+  EXPECT_FALSE(decode_status(packet));
+  auto status = decode_status(packet, true);
+  ASSERT_TRUE(status);
+  EXPECT_EQ(status->arming_disable_flags, 8U);
+  packet.payload[15] = 1;
+  EXPECT_FALSE(decode_status(packet, true));
+  packet.payload.resize(20);
+  EXPECT_FALSE(decode_status(packet, true));
+}
+
 TEST(Msp, ReadOnlyApiIdentityLayoutsRejectMalformedReplies) {
   using namespace robotics::msp;
   const auto api = decode_api_version({kApiVersion, {0, 1, 46}, false});

@@ -1,4 +1,5 @@
 #include <sys/stat.h>
+#include <tf2/LinearMath/Quaternion.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -11,6 +12,7 @@
 #include "flight_interfaces/msg/msp_raw_telemetry.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "robotics_core/msp_serial.hpp"
+#include "sensor_msgs/msg/imu.hpp"
 
 using namespace std::chrono_literals;
 class MspTelemetryNode final : public rclcpp::Node {
@@ -50,7 +52,9 @@ class MspTelemetryNode final : public rclcpp::Node {
     identity_pub_ = create_publisher<flight_interfaces::msg::MspControllerIdentity>(
         "flight_controller/identity", rclcpp::QoS(1).transient_local().reliable());
     diagnostics_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", 10);
-    timer_ = create_wall_timer(1s, [this] { tick(); });
+    attitude_pub_ = create_publisher<sensor_msgs::msg::Imu>("diagnostics/imu",
+                                                            rclcpp::SensorDataQoS().keep_last(2));
+    timer_ = create_wall_timer(100ms, [this] { tick(); });
   }
 
  private:
@@ -135,7 +139,12 @@ class MspTelemetryNode final : public rclcpp::Node {
           if (status_packet && !status_packet->error)
             raw.status_payload = status_packet->payload;
           const auto status =
-              status_packet ? robotics::msp::decode_status(*status_packet) : std::nullopt;
+              status_packet
+                  ? robotics::msp::decode_status(
+                        *status_packet,
+                        identity_.api_minor == 39 && identity_.firmware_variant == "CLFL" &&
+                            identity_.firmware_version_raw == std::vector<std::uint8_t>({2, 4, 1}))
+                  : std::nullopt;
           if (status) {
             raw.status_available = true;
             raw.cycle_time_us = status->cycle_time_us;
@@ -166,6 +175,31 @@ class MspTelemetryNode final : public rclcpp::Node {
               raw.raw_imu[i] = static_cast<std::int16_t>(bits < 32768 ? bits : bits - 65536);
             }
             ++valid_packets_;
+          }
+          const bool attitude_supported =
+              identity_.firmware_variant == "CLFL" &&
+              ((identity_.api_minor == 39 &&
+                identity_.firmware_version_raw == std::vector<std::uint8_t>({2, 4, 1})) ||
+               (identity_.api_minor == 19 &&
+                identity_.firmware_version_raw == std::vector<std::uint8_t>({1, 13, 0})));
+          const auto attitude_packet =
+              attitude_supported ? serial_->query(robotics::msp::kAttitude, 100ms) : std::nullopt;
+          const auto attitude =
+              attitude_packet ? robotics::msp::decode_attitude(*attitude_packet) : std::nullopt;
+          if (attitude) {
+            sensor_msgs::msg::Imu m;
+            m.header.stamp = now();  // host poll receipt, not exposure or controller sample time
+            m.header.frame_id = "base_link";
+            tf2::Quaternion q;
+            q.setRPY(attitude->radians[0], -attitude->radians[1], -attitude->radians[2]);
+            m.orientation.x = q.x();
+            m.orientation.y = q.y();
+            m.orientation.z = q.z();
+            m.orientation.w = q.w();
+            m.orientation_covariance[0] = m.orientation_covariance[4] =
+                m.orientation_covariance[8] = .01;
+            m.angular_velocity_covariance[0] = m.linear_acceleration_covariance[0] = -1;
+            attitude_pub_->publish(m);
           }
           if (modern && raw.status_payload.empty()) {
             if (++missed_status_ >= 3) {
@@ -222,6 +256,7 @@ class MspTelemetryNode final : public rclcpp::Node {
     diagnostics_->publish(diagnostics);
   }
   bool enabled_{};
+  rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr attitude_pub_;
   std::uint32_t valid_packets_{}, missed_ident_{}, missed_status_{};
   std::unique_ptr<robotics::msp::SerialTelemetry> serial_;
   flight_interfaces::msg::MspControllerIdentity identity_;

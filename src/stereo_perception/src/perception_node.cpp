@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <mutex>
 #include <nav_msgs/msg/odometry.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -17,7 +18,9 @@
 #include <sensor_msgs/msg/range.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 
+#include "flight_interfaces/msg/ground_observation.hpp"
 #include "flight_interfaces/msg/vehicle_state.hpp"
+#include "stereo_perception/ground_estimator.hpp"
 #include "stereo_perception/state_estimator.hpp"
 #include "stereo_perception/stereo_pipeline.hpp"
 #include "stereo_perception/stereo_synchronizer.hpp"
@@ -54,6 +57,10 @@ class PerceptionNode final : public rclcpp::Node {
         expected_right_frame_ != "right_camera_optical_frame")
       throw std::invalid_argument("invalid stereo optical frame identifiers");
     image_max_age_ = declare_parameter("image_max_age_s", .25);
+    ground_timing_uncertainty_ = declare_parameter("ground_timestamp_uncertainty_s", .02);
+    if (!std::isfinite(ground_timing_uncertainty_) || ground_timing_uncertainty_ <= 0 ||
+        ground_timing_uncertainty_ > .25)
+      throw std::invalid_argument("ground timing uncertainty must be a positive bounded estimate");
     if (!std::isfinite(image_max_age_) || image_max_age_ <= 0 || image_max_age_ > 10)
       throw std::invalid_argument("invalid image freshness threshold");
     diagnostic_frame_rate_ = declare_parameter("diagnostic_frame_rate", 5.0);
@@ -83,13 +90,13 @@ class PerceptionNode final : public rclcpp::Node {
         declare_parameter("body_from_left_optical_translation", std::vector<double>{0, 0, 0});
     const auto rotation_vector =
         declare_parameter("body_from_left_optical_rotation_vector", std::vector<double>{0, 0, 0});
-    const bool mounting_verified = declare_parameter("mounting_verified", false);
-    if (mode_ == "external" && !mounting_verified)
+    diagnostic_mode_ = declare_parameter("diagnostic_mode", false);
+    mounting_verified_ = declare_parameter("mounting_verified", false);
+    if (mode_ == "external" && !mounting_verified_ && !diagnostic_mode_)
       throw std::invalid_argument(
           "measured camera mounting required: set translation, rotation and mounting_verified");
-    const auto mount_translation = translation.empty() ? std::vector<double>{0, 0, 0} : translation;
-    const auto mount_rotation =
-        rotation_vector.empty() ? std::vector<double>{0, 0, 0} : rotation_vector;
+    const auto& mount_translation = translation;
+    const auto& mount_rotation = rotation_vector;
     if (initial_position.size() != 3 || mount_translation.size() != 3 ||
         mount_rotation.size() != 3) {
       throw std::invalid_argument("pose parameters must have three SI values");
@@ -204,29 +211,46 @@ class PerceptionNode final : public rclcpp::Node {
     left_info_ = create_publisher<sensor_msgs::msg::CameraInfo>("stereo/left/camera_info", sensor);
     right_info_ =
         create_publisher<sensor_msgs::msg::CameraInfo>("stereo/right/camera_info", sensor);
-    cloud_ = create_publisher<sensor_msgs::msg::PointCloud2>("perception/occupied_points", sensor);
-    odom_ = create_publisher<nav_msgs::msg::Odometry>("visual_odometry", 10);
-    fused_odom_ = create_publisher<nav_msgs::msg::Odometry>("flight/odometry",
-                                                            rclcpp::SensorDataQoS().keep_last(2));
-    state_ =
-        create_publisher<flight_interfaces::msg::VehicleState>("perception/state_estimate", sensor);
+    cloud_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+        diagnostic_mode_ ? "diagnostics/occupied_points" : "perception/occupied_points", sensor);
+    odom_ = create_publisher<nav_msgs::msg::Odometry>(
+        diagnostic_mode_ ? "diagnostics/visual_odometry" : "visual_odometry", 10);
+    fused_odom_ = create_publisher<nav_msgs::msg::Odometry>(
+        diagnostic_mode_ ? "diagnostics/odometry" : "flight/odometry",
+        rclcpp::SensorDataQoS().keep_last(2));
+    state_ = create_publisher<flight_interfaces::msg::VehicleState>(
+        diagnostic_mode_ ? "diagnostics/state_estimate" : "perception/state_estimate", sensor);
+    ground_ = create_publisher<flight_interfaces::msg::GroundObservation>(
+        diagnostic_mode_ ? "diagnostics/ground" : "perception/ground", sensor);
     diagnostics_ =
         create_publisher<diagnostic_msgs::msg::DiagnosticArray>("perception/diagnostics", 10);
     tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     static_tf_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
-    publish_static(calibration);
-    if (estimator_.fusion_enabled()) {
+    if (!diagnostic_mode_)
+      publish_static(calibration);
+    {
+      // Image processing must not delay the higher-rate IMU history. Estimator
+      // operations alone share this short critical section; OpenCV work does not.
+      imu_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+      rclcpp::SubscriptionOptions imu_options;
+      imu_options.callback_group = imu_group_;
       imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
-          "flight/imu", sensor, [this](sensor_msgs::msg::Imu::SharedPtr m) {
+          diagnostic_mode_ ? "diagnostics/imu" : "flight/imu", sensor,
+          [this](sensor_msgs::msg::Imu::SharedPtr m) {
             if (m->header.frame_id != "base_link")
               return;
             const double stamp = rclcpp::Time(m->header.stamp).seconds();
             if (stamp > now().seconds() || now().seconds() - stamp > .1)
               return;
+            std::lock_guard<std::mutex> guard(estimator_mutex_);
             const auto& q = m->orientation;
             const double n = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-            if (!std::isfinite(n) || std::abs(n - 1) > 1e-5)
+            if (!std::isfinite(n) || std::abs(n - 1) > 1e-5 ||
+                !std::isfinite(m->orientation_covariance[0]) || m->orientation_covariance[0] <= 0)
               return;
+            ground_up_ = {2 * (q.x * q.z - q.y * q.w), 2 * (q.y * q.z + q.x * q.w),
+                          1 - 2 * (q.x * q.x + q.y * q.y)};
+            ground_attitude_stamp_ = stamp;
             ep::InertialSample input;
             input.stamp = stamp;
             input.specific_force = {m->linear_acceleration.x, m->linear_acceleration.y,
@@ -242,15 +266,20 @@ class PerceptionNode final : public rclcpp::Node {
             input.acceleration_variance = m->linear_acceleration_covariance[0];
             input.attitude_variance = m->orientation_covariance[0];
             input.angular_variance = m->angular_velocity_covariance[0];
-            estimator_.inertial(input);
-            publish_fused();
-          });
-      range_sub_ = create_subscription<sensor_msgs::msg::Range>(
-          "flight/range", sensor, [this](sensor_msgs::msg::Range::SharedPtr m) {
-            if (m->header.frame_id == "range_down")
-              estimator_.range(m->range, rclcpp::Time(m->header.stamp).seconds(),
-                               get_parameter("range_variance").as_double());
-          });
+            if (estimator_.fusion_enabled()) {
+              estimator_.inertial(input);
+              publish_fused();
+            }
+          },
+          imu_options);
+      if (estimator_.fusion_enabled() && get_parameter("range_variance").as_double() > 0)
+        range_sub_ = create_subscription<sensor_msgs::msg::Range>(
+            "flight/range", sensor, [this](sensor_msgs::msg::Range::SharedPtr m) {
+              std::lock_guard<std::mutex> guard(estimator_mutex_);
+              if (m->header.frame_id == "range_down")
+                estimator_.range(m->range, rclcpp::Time(m->header.stamp).seconds(),
+                                 get_parameter("range_variance").as_double());
+            });
     }
     if (mode_ == "synthetic")
       truth_ = create_subscription<flight_interfaces::msg::VehicleState>(
@@ -332,8 +361,14 @@ class PerceptionNode final : public rclcpp::Node {
   }
   void tick() {
     if (mode_ == "external") {
-      if (now().seconds() - last_received_ > 2 * image_max_age_)
+      if (now().seconds() - last_received_ > 2 * image_max_age_) {
         diagnostic(2, "camera image timeout");
+        flight_interfaces::msg::GroundObservation unavailable;
+        unavailable.header.stamp = now();
+        unavailable.header.frame_id = "base_link";
+        unavailable.detail = "ground unavailable: camera image timeout";
+        ground_->publish(unavailable);
+      }
       return;
     }
     const int disconnect = get_parameter("disconnect_after_frames").as_int();
@@ -410,15 +445,51 @@ class PerceptionNode final : public rclcpp::Node {
   void process(const cv::Mat& left, const cv::Mat& right, double time) {
     auto begin = Clock::now();
     auto d = pipeline_->process(left, right);
+    bool attitude_valid;
+    cv::Vec3d up;
+    {
+      std::lock_guard<std::mutex> guard(estimator_mutex_);
+      attitude_valid = ground_attitude_stamp_ > 0 && std::abs(time - ground_attitude_stamp_) <= .1;
+      up = ground_up_;
+    }
+    const auto& calibration = pipeline_->calibration();
+    const auto plane = ground_estimator_.estimate(d.depth, calibration.p_left, body_from_camera_,
+                                                  attitude_valid ? up : cv::Vec3d(0, 0, 1),
+                                                  std::abs(calibration.p_right.at<double>(0, 3)),
+                                                  ground_timing_uncertainty_ + last_pair_delta_);
+    flight_interfaces::msg::GroundObservation ground;
+    ground.header.stamp = rclcpp::Time(static_cast<int64_t>(time * 1e9));
+    ground.header.frame_id = "base_link";
+    ground.valid = plane.valid;
+    ground.attitude_valid = attitude_valid;
+    ground.mounting_verified = mounting_verified_;
+    ground.normal.x = plane.normal[0];
+    ground.normal.y = plane.normal[1];
+    ground.normal.z = plane.normal[2];
+    ground.vertical_distance_m = plane.distance;
+    ground.variance_m2 = plane.variance;
+    ground.inlier_fraction = plane.inlier_fraction;
+    ground.samples = plane.samples;
+    ground.detail = plane.detail +
+                    (attitude_valid ? "; current IMU gravity"
+                                    : "; nominal body-up only, IMU attitude unavailable") +
+                    (mounting_verified_ ? "; mounting verified"
+                                        : "; provisional mounting, not eligible for control");
+    ground_->publish(ground);
     auto result = vo_->update(d.rectified_left, d.depth, time);
     last_vo_inliers_ = result.inliers;
     last_vo_reprojection_error_ = result.reprojection_error;
     auto estimation_begin = Clock::now();
-    auto state = estimator_.update(result, time);
+    ep::EstimatedState state;
+    bool fusion_healthy;
+    {
+      std::lock_guard<std::mutex> guard(estimator_mutex_);
+      state = estimator_.update(result, time);
+      fusion_healthy = !estimator_.fusion_enabled() || estimator_.fused(now().seconds()).healthy;
+    }
     double estimator_ms = ms(estimation_begin);
     rclcpp::Time stamp(static_cast<int64_t>(time * 1e9));
-    bool valid = state.usable(now().seconds()) &&
-                 (!estimator_.fusion_enabled() || estimator_.fused(now().seconds()).healthy);
+    bool valid = state.usable(now().seconds()) && fusion_healthy;
     // Image diagnostics never determine perception/control cadence. Use monotonic time so
     // ROS clock adjustments cannot trigger bursts, and copy only requested products.
     if (begin >= next_diagnostic_frame_) {
@@ -435,7 +506,7 @@ class PerceptionNode final : public rclcpp::Node {
     double cloud_ms{};
     if (valid && cloud_->get_subscription_count() > 0) {
       auto points = pipeline_->point_cloud(d, 4, &cloud_ms);
-      publish_cloud(points, state.world_from_camera, stamp);
+      publish_cloud(points, state.world_from_camera, stamp, plane, up, attitude_valid);
     }
     double valid_fraction = cv::countNonZero(d.valid_mask) / double(d.valid_mask.total()), mae = 0,
            pose_error = 0;
@@ -513,22 +584,35 @@ class PerceptionNode final : public rclcpp::Node {
     }
   }
   void publish_cloud(const std::vector<cv::Point3f>& points, const cv::Matx44d& pose,
-                     const rclcpp::Time& s) {
+                     const rclcpp::Time& s, const ep::GroundEstimate& plane, const cv::Vec3d& up,
+                     bool attitude_valid) {
     sensor_msgs::msg::PointCloud2 m;
     m.header.stamp = s;
     m.header.frame_id = "map";
     sensor_msgs::PointCloud2Modifier mod(m);
-    mod.setPointCloud2FieldsByString(1, "xyz");
+    mod.setPointCloud2Fields(4, "x", 1, sensor_msgs::msg::PointField::FLOAT32, "y", 1,
+                             sensor_msgs::msg::PointField::FLOAT32, "z", 1,
+                             sensor_msgs::msg::PointField::FLOAT32, "ground", 1,
+                             sensor_msgs::msg::PointField::FLOAT32);
     mod.resize(points.size());
     sensor_msgs::PointCloud2Iterator<float> x(m, "x"), y(m, "y"), z(m, "z");
+    sensor_msgs::PointCloud2Iterator<float> support(m, "ground");
     for (const auto& p : points) {
       auto q = pose * cv::Vec4d(p.x, p.y, p.z, 1);
       *x = q[0];
       *y = q[1];
       *z = q[2];
+      const auto body = body_from_camera_ * cv::Vec4d(p.x, p.y, p.z, 1);
+      const cv::Vec3d body_point(body[0], body[1], body[2]);
+      *support = plane.valid && attitude_valid && mounting_verified_ &&
+                         std::abs(plane.normal.dot(body_point) +
+                                  plane.distance * plane.normal.dot(up)) <= .025
+                     ? 1.f
+                     : 0.f;
       ++x;
       ++y;
       ++z;
+      ++support;
     }
     cloud_->publish(m);
   }
@@ -585,7 +669,8 @@ class PerceptionNode final : public rclcpp::Node {
     t.transform.translation.y = m.position.y;
     t.transform.translation.z = m.position.z;
     t.transform.rotation = o.pose.pose.orientation;
-    tf_->sendTransform(t);
+    if (!diagnostic_mode_)
+      tf_->sendTransform(t);
   }
   void publish_fused() {
     const auto s = estimator_.fused(now().seconds());
@@ -645,7 +730,8 @@ class PerceptionNode final : public rclcpp::Node {
       t.transform.translation.y = state.position.y;
       t.transform.translation.z = state.position.z;
       t.transform.rotation = o.pose.pose.orientation;
-      tf_->sendTransform(t);
+      if (!diagnostic_mode_)
+        tf_->sendTransform(t);
     }
   }
   void publish_static(const ep::StereoCalibration& calibration) {
@@ -722,6 +808,15 @@ class PerceptionNode final : public rclcpp::Node {
       item.value = value;
       s.values.push_back(item);
     };
+    add("operating_mode", diagnostic_mode_ ? "non-actuating calibrated diagnostics" : "production");
+    add("mounting_verified", mounting_verified_ ? "true" : "false");
+    add("state_topic",
+        diagnostic_mode_ ? "diagnostics/state_estimate" : "perception/state_estimate");
+    {
+      std::lock_guard<std::mutex> guard(estimator_mutex_);
+      add("fusion_status", estimator_.fusion_enabled() ? estimator_.fusion_status()
+                                                       : "disabled; visual diagnostics only");
+    }
     const bool observed = processed_frames_ > 0;
     auto measurement = [&](double value) {
       return observed ? std::to_string(value) : std::string("unavailable");
@@ -776,6 +871,11 @@ class PerceptionNode final : public rclcpp::Node {
   std::unique_ptr<ep::StereoPipeline> pipeline_;
   std::unique_ptr<ep::StereoVisualOdometry> vo_;
   ep::StateEstimator estimator_;
+  std::mutex estimator_mutex_;
+  rclcpp::CallbackGroup::SharedPtr imu_group_;
+  ep::GroundEstimator ground_estimator_;
+  cv::Vec3d ground_up_{0, 0, 1};
+  double ground_attitude_stamp_{}, ground_timing_uncertainty_{};
   ep::StereoSynchronizer sync_;
   std::map<std::uint64_t, std::pair<cv::Mat, double>> left_buffer_, right_buffer_;
   std::uint64_t sequence_{};
@@ -788,7 +888,7 @@ class PerceptionNode final : public rclcpp::Node {
   double diagnostic_frame_rate_{}, processing_rate_{}, last_processed_stamp_{}, last_pair_delta_{};
   double last_processing_ms_{}, last_rectify_ms_{}, last_disparity_ms_{}, last_depth_ms_{};
   double last_cloud_ms_{}, last_vo_ms_{}, last_valid_fraction_{};
-  bool saved_{};
+  bool saved_{}, diagnostic_mode_{}, mounting_verified_{};
   double start_{}, last_received_{}, last_recorded_stamp_{};
   double image_max_age_{};
   double pending_recorded_stamp_{}, recorded_epoch_{}, replay_epoch_{};
@@ -811,6 +911,7 @@ class PerceptionNode final : public rclcpp::Node {
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_, fused_odom_;
   rclcpp::Publisher<flight_interfaces::msg::VehicleState>::SharedPtr state_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_;
+  rclcpp::Publisher<flight_interfaces::msg::GroundObservation>::SharedPtr ground_;
   rclcpp::Subscription<flight_interfaces::msg::VehicleState>::SharedPtr truth_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr synthetic_pose_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr left_sub_, right_sub_;
@@ -823,7 +924,10 @@ class PerceptionNode final : public rclcpp::Node {
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
   try {
-    rclcpp::spin(std::make_shared<PerceptionNode>());
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions{}, 2);
+    auto node = std::make_shared<PerceptionNode>();
+    executor.add_node(node);
+    executor.spin();
   } catch (const std::exception& e) {
     RCLCPP_FATAL(rclcpp::get_logger("stereo_perception"), "%s", e.what());
     rclcpp::shutdown();

@@ -6,7 +6,7 @@
 #include "robotics_core/navigation_types.hpp"
 
 namespace robotics::navigation {
-enum class Occupancy : std::uint8_t { kUnknown = 0, kFree = 1, kOccupied = 2 };
+enum class Occupancy : std::uint8_t { kUnknown = 0, kFree = 1, kOccupied = 2, kGround = 3 };
 class VoxelMap {
  public:
   using Index = std::array<std::size_t, 3>;
@@ -24,10 +24,16 @@ class VoxelMap {
                      bool endpoint_is_hit = true);
   // Batch semantics: occupied endpoints take priority over free rays in the same frame.
   void integrate_cloud(const Vec3& origin, const std::vector<Vec3>& endpoints, double max_range,
-                       double observation_stamp = 0);
+                       double observation_stamp = 0, const std::vector<std::uint8_t>& ground = {});
   void expire_observations(double now, double maximum_age);
   void seed_verified_free(const Vec3& lower, const Vec3& upper, double stamp, double lifetime = 0);
   VoxelMap inflated(double radius, bool inflate_unknown = false) const;
+  // A verified support surface is occupied for normal planning. Only this
+  // vertical contact corridor permits that surface; unknown/obstacle cells block.
+  void seed_support_plane(const Vec3& lower, const Vec3& upper, double floor_z, double stamp,
+                          double lifetime);
+  bool ground_contact_corridor_clear(const Vec3& from, const Vec3& to, double radius,
+                                     double floor_z, double tolerance) const;
   bool segment_occupied(const Vec3& a, const Vec3& b, double spacing,
                         bool unknown_is_occupied = true, std::size_t* checks = nullptr) const;
   std::vector<Vec3> occupied_centers() const;

@@ -56,6 +56,16 @@ TEST_F(FusionTest, StationaryGravityBiasCovarianceAndNoPrivilegedInput) {
     EXPECT_GT(state.covariance(i, i), 0);
   EXPECT_LT(cv::norm(state.covariance - state.covariance.t()), 1e-10);
 }
+TEST_F(FusionTest, StereoImuInitializationHasNoRangeSensorPrerequisite) {
+  config.range_variance = config.range_ground_distance = 0;
+  estimator.configure_fusion(config);
+  estimator.update(visual, time);
+  initialize();
+  EXPECT_TRUE(estimator.fused(time).healthy);
+  EXPECT_FALSE(estimator.range(.25, time, .0001));
+  config.range_ground_distance = .25;
+  EXPECT_THROW(estimator.configure_fusion(config), std::invalid_argument);
+}
 TEST_F(FusionTest, MovingInitializationAndInvalidCovarianceAreRejected) {
   input.stamp = 1.01;
   input.angular_velocity = {0, 0, .2};

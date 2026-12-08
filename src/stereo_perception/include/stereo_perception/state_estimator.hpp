@@ -50,6 +50,11 @@ class StateEstimator {
   bool fusion_enabled() const {
     return fusion_enabled_;
   }
+  const char* fusion_status() const {
+    return fusion_lost_    ? fusion_failure_
+           : history_size_ ? "initialized; freshness/covariance gates active"
+                           : "awaiting stationary visual/IMU initialization";
+  }
 
  private:
   EstimatedState state_;
@@ -65,6 +70,7 @@ class StateEstimator {
   bool correct_range(FusedState&, double distance, double variance);
   FusionConfig fusion_config_;
   bool fusion_enabled_{}, fusion_lost_{};
+  const char* fusion_failure_{"none"};
   std::array<FusionFrame, 64> history_{};
   std::size_t history_head_{}, history_size_{}, stationary_count_{};
   cv::Vec3d stationary_bias_sum_{};

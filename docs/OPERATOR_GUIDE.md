@@ -455,5 +455,112 @@ require the intended acquisition container and camera identities; absent depth
 requires calibrated perception; incompatible calibration requires matching
 ordering/resolution; stale telemetry requires source/connectivity investigation.
 Keep output inhibited while diagnosing. Native Pi performance, actual firmware
-compatibility, physical calibration, the existing analog acquisition path and
-supervised commissioning remain evidence-dependent.
+compatibility, physical acceptance of stereo ground/localization and
+supervised controller commissioning remain evidence-dependent.
+
+## Saved-calibration commissioning progression
+
+The Connection tab now offers **Start saved acquisition**, **Start calibrated
+diagnostics**, and **Start integrated read-only diagnostics**. These use the
+installed `hardware.yaml`; they do not replace it with a template or select a
+new frame rate. Stop the existing preview through **Stop acquisition-only
+preview** before changing its mode, then connect maintenance to
+`robotics-preview`. Closing/reconnecting maintenance releases only that client's
+exclusive lease. An ownership error identifies another session; close its
+owning dashboard rather than killing it automatically.
+
+For the installed OV9281 pair, retain 640×480 MJPG at 100 FPS, the saved
+checkerboard calibration, and 5 ms host receipt pairing. Receipt pairing does
+not establish exposure synchronization. No new checkerboard capture or mounting
+measurement is required merely to open calibrated diagnostics.
+
+1. In Diagnostics, select Raw, Rectified, Disparity or Depth. A negative/invalid
+   localization result does not prevent inspection of these calibrated products.
+   Spatial inspection uses the recorded optical-to-FLU transform once. Ground
+   diagnostics report **body-origin vertical clearance**, plane support,
+   uncertainty, validity and freshness; they are neither forward obstacle depth
+   nor overall aircraft height. Missing ground is reported explicitly.
+2. With actuator authority absent, select a positive body axis (x forward,
+   y left, z up), press **Begin reference**, move the aircraft gently while
+   retaining textured stereo overlap, and press **Finish reference**. Rotations
+   use right-handed roll/pitch/yaw. Results contain the observed displacement
+   and rotation and persist under `operations/mount_reference.json`. A rejected
+   or lost/stale estimate cannot verify mounting. Restart diagnostics after a
+   latched VO loss; restarting never accepts evidence or arms the controller.
+3. Compare those results with the physical motion. Record `camera_mount`
+   evidence in Hardware & commissioning with the actual procedure/results and
+   an independently verified classification only after that comparison passes.
+   Starting diagnostics never sets `mounting_verified`. To persist that flag,
+   stop diagnostics, start saved acquisition, reconnect, load configuration,
+   and edit the existing `stereo_perception/mounting_verified` parameter.
+   Recorded translation/rotation remain the installation values; do not enter
+   the conventional optical-to-FLU rotation as an additional rotation vector.
+4. While in acquisition-only preview, **Prepare stereo flight configuration
+   from saved hardware** migrates `physical_flight.yaml`: it copies saved camera
+   acquisition/calibration/mounting, selects stereo ground, and deactivates legacy
+   range corrections. Production-only controller, estimator and navigation
+   settings remain available for review. Baseline consistency bounds can be
+   derived from the existing calibrated translation; this is not independent
+   metrology. Conflicting existing calibration references require review.
+   Configuration writes archive prior content by hash and keep `.yaml.previous`.
+   Unrelated evidence retains its original classification and observation time;
+   relevant geometry changes require review. Repeating this preparation is
+   idempotent. It never enables actuator output or completes physical evidence.
+5. Start integrated read-only diagnostics to inspect current controller identity,
+   telemetry and attitude alongside stereo. The installed firmware observed
+   during release work is Cleanflight 2.4.1 / MSP API 1.39 / SRF3. Its read-only
+   diagnostic attitude uses the recorded aligned installation and an explicit
+   engineering uncertainty; it is isolated from production IMU fusion. Raw
+   sensor counts, poll spans and unavailable measurements remain visible.
+6. Readiness modes distinguish diagnostics, integrated diagnostics,
+   commissioning, controlled testing and autonomous evaluation. Diagnostic
+   topic isolation is distinct from the aircraft's physical armed/inhibited
+   state, which requires authoritative controller observations. IR evidence is
+   optional and does not gate this stereo installation. Access to a read-only
+   procedure does not require its later physical acceptance evidence.
+
+Equivalent Pi commands, using the existing source checkout and deployment data:
+
+```bash
+bash scripts/pi_deploy.sh preview-stop
+bash scripts/pi_deploy.sh preview-saved
+# After reviewing/saving configuration, stop before selecting another camera owner:
+bash scripts/pi_deploy.sh preview-stop
+bash scripts/pi_deploy.sh perception
+# Or, with the saved msp_telemetry transport/protocol/serial path configured read-only:
+bash scripts/pi_deploy.sh preview-stop
+bash scripts/pi_deploy.sh integrated-preview
+```
+
+Production supports the verified packet layouts of Cleanflight 1.13/API 1.19
+and the installed 2.4.1/API 1.39; other firmware remains rejected. The latter
+uses battery/motor configuration queries 32/131 instead of retired query 114,
+plus its extended status packet. Read-only inventory retains rejected-query
+results rather than discarding the other identity/configuration replies:
+
+```bash
+python3 scripts/capture_cleanflight_profile.py \
+  --device /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0 \
+  --baud 115200 --output deployment_data/operations/controller_inventory_NEW.json
+```
+
+Run inventory with other serial owners stopped; choose a new output filename.
+The draft is not an accepted control profile. The observed installed settings
+include a DROP failsafe and lack commissioned AUX arming/mode configuration;
+production correctly rejects those settings. Independently supervised firmware
+configuration, propeller-free motor order/direction/stabilization/recovery tests,
+and acceptance of the actual ground detector are still physical commissioning.
+Use the controller's native firmware commissioning facilities and the existing
+[physical-flight procedure](physical_flight.md); no complete Pi autonomy profile
+is needed to inspect/configure/test the controller independently. Do not label
+an MSP acknowledgement as a verified motor action, stabilization response or
+recovery result.
+
+Only after applicable physical evidence and the authoritative controller
+profile are accepted should the operator separately enable the supported flight
+backend and request **S**, **A**, and **T**. **Space**, **L**, **E**, **D**, and
+**Q** retain hold, landing, emergency latch, grounded disarm, and safe-quit
+semantics. No diagnostic, migration, startup, build or automated test supplies
+that authorization. The strict production launch still requires verified
+mounting and real stereo/IMU fusion; isolated diagnostic state, clouds, ground
+observations and TF cannot authorize it.

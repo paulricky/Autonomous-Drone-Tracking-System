@@ -56,12 +56,16 @@ def start(context):
         Node(package="stereo_perception", executable="uvc_stereo_node", parameters=[str(config)], output="screen"),
         Node(package="stereo_perception", executable="perception_node", parameters=[str(config)], output="screen"),
         Node(package="robotics_core", executable="cleanflight_adapter_node", parameters=[str(config)], output="screen"),
-        Node(package="robotics_core", executable="range_sensor_node", parameters=[str(config)], output="screen"),
         Node(package="robotics_core", executable="onboard_health_node", parameters=[str(config)], output="screen"),
         Node(package="robotics_core", executable="physical_navigation_node", parameters=[str(config),
-             {"takeoff_height": record["control"]["takeoff_height"]}], output="screen"),
+             {"takeoff_height": record["control"]["takeoff_height"],
+              "ground_contact_clearance_m": record["control"]["ground_height"],
+              "ground_contact_tolerance_m": record["control"]["ground_tolerance"],
+              "ground_contact_max_variance_m2": adapter.get("ground_max_variance_m2", .01)}], output="screen"),
         Node(package="robotics_core", executable="operator_receiver_node", parameters=[str(config)], output="screen"),
     ]
+    if adapter.get("ground_source", "range") == "range":
+        nodes.append(Node(package="robotics_core", executable="range_sensor_node", parameters=[str(config)], output="screen"))
     handlers = [RegisterEventHandler(OnProcessExit(target_action=node, on_exit=[LogInfo(
         msg="Physical component exited: controller freshness and independent FC failsafe remain authoritative")])) for node in nodes]
     return [*nodes, *handlers]

@@ -90,8 +90,11 @@ TEST(CleanflightConfig, MissingOrInventedResponseCannotPass) {
   c.roll_sign = 0;
   EXPECT_FALSE(c.validate());
   c = laboratory_config();
-  c.ground_height = .05;
+  c.ground_height = .01;
   EXPECT_FALSE(c.validate());
+  c = laboratory_config();
+  c.ground_height = .05;  // Stereo body-origin clearance is not the Sharp 10 cm minimum.
+  EXPECT_TRUE(c.validate());
 }
 TEST_F(CleanflightTest, StartupEnableAndTransmittedArmingRemainDistinct) {
   ground();
@@ -233,4 +236,29 @@ TEST(CleanflightProfile, RejectsUnverifiedLayoutsOverflowAndUnsafeReceiverModes)
   broken = record;
   broken["evidence"]["independent_recovery_test"] = "";
   EXPECT_THROW(CleanflightProfile::load(broken), std::invalid_argument);
+}
+TEST(CleanflightProfile, InstalledCleanflight241UsesVersionedSnapshotsAndRetainsFailsafeGates) {
+  std::ifstream file(CLEANFLIGHT_FIXTURE);
+  nlohmann::json record;
+  file >> record;
+  auto& packets = record["expected_packets"];
+  packets["1"] = "000127";
+  packets["3"] = "020401";
+  packets["4"] = "53524633000000020a5350524143494e4746330a5350524143494e47463300";
+  packets["44"] = "006c07dc051a0400750343080213280500000000000000";
+  packets["77"] = record["expected_packets"]["77"].get<std::string>() + std::string(60, '0');
+  packets["111"] = record["expected_packets"]["111"].get<std::string>() + "646400";
+  packets["32"] = "212a2300000100";  // simulated ADC battery settings, not aircraft evidence
+  packets["131"] = "2e04d007e803";
+  packets.erase("114");
+  ASSERT_NO_THROW(CleanflightProfile::load(record));
+  auto broken = record;
+  broken["expected_packets"]["75"] =
+      "040ae80300640001";  // observed DROP setting must remain rejected
+  EXPECT_THROW(CleanflightProfile::load(broken), std::invalid_argument);
+  for (const auto* command : {"32", "131", "44", "4"}) {
+    broken = record;
+    broken["expected_packets"][command] = "00";
+    EXPECT_THROW(CleanflightProfile::load(broken), std::invalid_argument);
+  }
 }

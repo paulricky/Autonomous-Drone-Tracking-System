@@ -52,13 +52,14 @@ struct Status {
   std::uint16_t cycle_time_us{}, i2c_errors{}, sensor_flags{};
   std::uint32_t mode_flags{};
   std::uint8_t profile{};
+  std::uint32_t arming_disable_flags{};
 };
 struct Analog {
   std::uint8_t battery_raw{};
   std::uint16_t power_meter{}, rssi{}, current_raw{};
 };
 std::optional<Ident> decode_ident(const Packet&);
-std::optional<Status> decode_status(const Packet&);
+std::optional<Status> decode_status(const Packet&, bool cleanflight_2_4 = false);
 std::optional<Analog> decode_analog(const Packet&);
 std::vector<std::uint8_t> encode(std::uint8_t command,
                                  const std::vector<std::uint8_t>& payload = {});

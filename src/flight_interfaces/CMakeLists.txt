@@ -9,6 +9,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/FlightControllerStatus.msg" "msg/PlannerStatus.msg"
   "msg/TrajectoryPoint.msg" "msg/TimedTrajectory.msg" "msg/VehicleState.msg" "msg/ControlCommand.msg"
   "msg/MspRawTelemetry.msg"
+  "msg/GroundObservation.msg"
   "msg/MspControllerIdentity.msg"
   "action/NavigateToPose.action"
   DEPENDENCIES builtin_interfaces geometry_msgs std_msgs)

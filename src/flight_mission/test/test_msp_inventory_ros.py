@@ -42,7 +42,7 @@ def test_msp_rejects_invalid_device_before_transport(tmp_path, kind):
 
 @pytest.mark.skipif(platform.system() != "Linux" or os.geteuid() != 0,
                     reason="persistent serial fixture requires isolated root Linux container")
-@pytest.mark.parametrize("profile", ["modern", "legacy", "unsupported_api"])
+@pytest.mark.parametrize("profile", ["modern", "legacy", "unsupported_api", "cleanflight241"])
 def test_msp_identity_telemetry_and_disconnect_are_read_only(tmp_path, profile):
     master, slave = pty.openpty()
     path = Path("/dev/serial/by-id") / f"robotics-test-{os.getpid()}-{profile}"
@@ -56,6 +56,9 @@ def test_msp_identity_telemetry_and_disconnect_are_read_only(tmp_path, profile):
                  100: bytes([1, 2, 0, 0, 0, 0, 0]),
                  101: status_payload + (b"\x01\x02" if profile == "modern" else b""),
                  110: bytes(9 if profile == "modern" else 7), 102: bytes(18)}
+    if profile == 'cleanflight241':
+        responses.update({1:bytes([0,1,39]), 2:b'CLFL', 3:bytes([2,4,1]), 4:b'SRF3\x00\x00',
+            101:status_payload+bytes(5)+bytes([24])+bytes(4), 108:bytes(6)})
 
     def peer():
         pending = bytearray()
@@ -81,7 +84,7 @@ def test_msp_identity_telemetry_and_disconnect_are_read_only(tmp_path, profile):
                 return
 
     thread = threading.Thread(target=peer, daemon=True)
-    namespace = "/msp_test_" + str(os.getpid())
+    namespace = "/msp_test_" + str(os.getpid()) + '_' + profile
     rclpy.init()
     node = rclpy.create_node("msp_inventory_test", namespace=namespace)
     identities, telemetry, statuses = [], [], []
@@ -118,14 +121,18 @@ def test_msp_identity_telemetry_and_disconnect_are_read_only(tmp_path, profile):
                 assert not raw.ident_available and not raw.status_available
                 assert len(raw.status_payload) == 13 and len(raw.analog_payload) == 9
                 assert 100 not in seen
-            else:
+            elif profile == 'legacy':
                 assert not identity.api_available and raw.ident_available and raw.status_available
                 assert seen[:2] == [1, 100]
+            else:
+                assert identity.firmware_variant == 'CLFL' and identity.api_minor == 39
+                assert raw.status_available and len(raw.status_payload) == 21 and 108 in seen
+                assert not raw.ident_available and 100 not in seen
             stop.set(); thread.join(timeout=2)
             os.close(master); master = None
             until(lambda: bool(statuses and not statuses[-1].connected))
         assert not errors
-        assert set(seen) <= {1, 2, 3, 4, 100, 101, 102, 110}
+        assert set(seen) <= ({1, 2, 3, 4, 100, 101, 102, 110, 108} if profile == 'cleanflight241' else {1, 2, 3, 4, 100, 101, 102, 110})
         assert process.poll() is None
     finally:
         stop.set(); thread.join(timeout=2)

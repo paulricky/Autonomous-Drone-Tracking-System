@@ -103,31 +103,62 @@ CleanflightProfile CleanflightProfile::load(const nlohmann::json& record) {
     }
     p.expected_packets.emplace(command, std::move(bytes));
   }
-  for (int command : {1, 2, 3, 4, 34, 36, 44, 59, 64, 75, 77, 111, 114, 119, 125, 160})
+  for (int command : {1, 2, 3, 4, 34, 36, 44, 59, 64, 75, 77, 111, 119, 125, 160})
     if (!p.expected_packets.count(command))
       throw std::invalid_argument(
           "complete identity, AUX, RX, scaling and failsafe snapshots required");
   const auto& api = p.expected_packets.at(1);
   const auto& board = p.expected_packets.at(4);
-  if (api != std::vector<std::uint8_t>({0, 1, 19}) ||
+  const bool legacy = api == std::vector<std::uint8_t>({0, 1, 19}) &&
+                      p.expected_packets.at(3) == std::vector<std::uint8_t>({1, 13, 0});
+  const bool current = api == std::vector<std::uint8_t>({0, 1, 39}) &&
+                       p.expected_packets.at(3) == std::vector<std::uint8_t>({2, 4, 1});
+  if ((!legacy && !current) ||
       p.expected_packets.at(2) != std::vector<std::uint8_t>({'C', 'L', 'F', 'L'}) ||
-      p.expected_packets.at(3) != std::vector<std::uint8_t>({1, 13, 0}) || board.size() != 6 ||
+      (legacy ? board.size() != 6 : board.size() < 9 || board.size() > 64) ||
       std::string(board.begin(), board.begin() + 4) != "SRF3" ||
       p.expected_packets.at(160).size() != 12)
-    throw std::invalid_argument("unsupported Cleanflight v1 firmware/board/API profile");
+    throw std::invalid_argument(
+        "supported SRF3 profiles: Cleanflight 1.13/API 1.19 or 2.4.1/API 1.39");
+  if (current) {
+    // CLFL_v2.4.1 src/main/interface/msp.c: length-prefixed target/board/manufacturer.
+    std::size_t offset = 8;
+    for (int field = 0; field < 3; ++field) {
+      if (offset >= board.size())
+        throw std::invalid_argument("truncated Cleanflight board identity");
+      const auto length = board[offset++];
+      if (offset + length > board.size() ||
+          (field == 0 &&
+           std::string(board.begin() + offset, board.begin() + offset + length) != "SPRACINGF3"))
+        throw std::invalid_argument("unsupported Cleanflight target identity");
+      offset += length;
+    }
+    if (offset != board.size())
+      throw std::invalid_argument("unsupported Cleanflight board identity extension");
+  }
   if (std::all_of(p.expected_packets.at(160).begin(), p.expected_packets.at(160).end(),
                   [](auto v) { return v == 0; }) ||
-      p.expected_packets.at(44).size() != 12 || p.expected_packets.at(59).size() != 1 ||
-      p.expected_packets.at(75).size() != 8 || p.expected_packets.at(77).size() != 24 ||
-      p.expected_packets.at(111).size() != 11 || p.expected_packets.at(114).size() != 22 ||
+      p.expected_packets.at(44).size() != (legacy ? 12 : 23) ||
+      p.expected_packets.at(59).size() != 1 || p.expected_packets.at(75).size() != 8 ||
+      (legacy ? p.expected_packets.at(77).size() != 24 : p.expected_packets.at(77).size() != 54) ||
+      p.expected_packets.at(111).size() != (legacy ? 11 : 14) ||
       p.expected_packets.at(125).size() != 5)
     throw std::invalid_argument("unsupported or incomplete firmware packet layout");
+  if (legacy && (!p.expected_packets.count(114) || p.expected_packets.at(114).size() != 22))
+    throw std::invalid_argument("legacy firmware requires the MSP_MISC snapshot");
+  if (current && (!p.expected_packets.count(32) || p.expected_packets.at(32).size() != 7 ||
+                  !p.expected_packets.count(131) || p.expected_packets.at(131).size() != 6 ||
+                  p.expected_packets.at(32)[5] != 1))
+    throw std::invalid_argument(
+        "Cleanflight 2.4 requires motor bounds and enabled ADC battery monitoring snapshots");
   const auto& failsafe = p.expected_packets.at(75);
   if (failsafe[0] == 0 || failsafe[1] == 0 || failsafe[4] != 0 || failsafe[7] != 0)
     throw std::invalid_argument("bounded timed landing failsafe required; KILL/DROP not supported");
   const auto& features = p.expected_packets.at(36);
-  if (features.size() != 4 || !(features[1] & 0x40) || !(features[1] & 1) || !(features[0] & 2) ||
-      (features[0] & 9) || (features[1] & 0x30) || p.expected_packets.at(64).size() != 8)
+  if (features.size() != 4 || !(features[1] & 0x40) ||
+      (legacy && (!(features[1] & 1) || !(features[0] & 2))) || (features[0] & 9) ||
+      (features[1] & 0x30) || (current && (features[3] & 2)) ||
+      p.expected_packets.at(64).size() != 8)
     throw std::invalid_argument("verified RX_MSP and eight-channel mapping required");
   for (int i = 0; i < 8; ++i)
     if (p.expected_packets.at(64)[i] != p.control.channel_map[i])

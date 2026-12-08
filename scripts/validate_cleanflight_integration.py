@@ -21,20 +21,54 @@ def run(root, scenario):
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
     from std_msgs.msg import String
-    from flight_interfaces.msg import VehicleState, TimedTrajectory
+    from flight_interfaces.msg import VehicleState, TimedTrajectory, GroundObservation
+    from diagnostic_msgs.msg import DiagnosticArray
     from robotics_tools.simulation.cleanflight_mock import write_simulated_setup
 
     output = root / scenario
     config, _, key_path = write_simulated_setup(output)
+    if scenario == 'stereo_lifecycle':
+        import yaml
+        data = yaml.safe_load(config.read_text())
+        data['cleanflight_adapter']['ros__parameters']['ground_source'] = 'stereo'
+        data['stereo_perception']['ros__parameters'].update(mounting_verified=True,
+            range_variance=0., range_ground_distance=0.)
+        config.write_text(yaml.safe_dump(data))
     key = key_path.read_text().strip().encode()
     node = rclpy.create_node('cleanflight_integration_observer')
     status, plant, estimates, trajectories, replies = [], [], [], [], []
+    transitions = []
+    latest_clearance, latest_ground = {}, {}
+    def clearance(message):
+        latest_clearance.clear()
+        latest_clearance.update(json.loads(message.data))
+    def ground(message):
+        latest_ground.update(valid=message.valid, attitude_valid=message.attitude_valid,
+            distance=message.vertical_distance_m, variance=message.variance_m2,
+            normal=[message.normal.x, message.normal.y, message.normal.z], detail=message.detail)
+    def controller_status(message):
+        value = json.loads(message.data)
+        status.append(value)
+        # Keep the onset of a failed transition, not only its final latched state.
+        if len(transitions) < 1000:
+            transitions.append(dict(time=time.monotonic(), status=value,
+                                    plant=plant[-1] if plant else None,
+                                    clearance=dict(latest_clearance), ground=dict(latest_ground)))
+    diagnostics = []
+    def diagnostic(message):
+        for value in message.status:
+            if value.name == 'stereo_perception':
+                diagnostics.append(dict(message=value.message, values={item.key:item.value for item in value.values}))
+        del diagnostics[:-32]
     subscriptions = [
-        node.create_subscription(String, 'flight/status', lambda m: status.append(json.loads(m.data)), 10),
+        node.create_subscription(String, 'flight/status', controller_status, 10),
         node.create_subscription(String, 'simulation/controller_status', lambda m: plant.append(json.loads(m.data)), 10),
         node.create_subscription(VehicleState, 'perception/state_estimate', lambda m: estimates.append(
             dict(valid=m.valid, ground_truth=m.ground_truth, z=m.position.z)), qos_profile_sensor_data),
         node.create_subscription(TimedTrajectory, 'planning/trajectory', lambda m: trajectories.append(m), 10),
+        node.create_subscription(DiagnosticArray, 'perception/diagnostics', diagnostic, 10),
+        node.create_subscription(String, 'flight/clearance', clearance, 1),
+        node.create_subscription(GroundObservation, 'perception/ground', ground, qos_profile_sensor_data),
     ]
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setblocking(False)
@@ -168,7 +202,9 @@ def run(root, scenario):
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
             result.update(checkpoints=checkpoints, statuses=status[-20:], plant=plant[-20:],
-                          estimates=len(estimates), trajectories=len(trajectories), replies=replies[-10:])
+                          transitions=transitions,
+                          estimates=len(estimates), trajectories=len(trajectories), replies=replies[-10:],
+                          perception_diagnostics=diagnostics)
             usage = resource.getrusage(resource.RUSAGE_CHILDREN)
             result['profiling'] = dict(wall_s=time.monotonic()-begun,
                 child_user_cpu_s=usage.ru_utime-usage_before.ru_utime,
@@ -184,7 +220,7 @@ def main():
     import rclpy
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--scenarios', nargs='+', choices=['lifecycle', 'operator_loss', 'serial_loss', 'low_battery', 'telemetry'],
+    parser.add_argument('--scenarios', nargs='+', choices=['lifecycle', 'stereo_lifecycle', 'operator_loss', 'serial_loss', 'low_battery', 'telemetry'],
                         default=['lifecycle', 'operator_loss', 'serial_loss', 'low_battery'])
     args = parser.parse_args()
     rclpy.init()
