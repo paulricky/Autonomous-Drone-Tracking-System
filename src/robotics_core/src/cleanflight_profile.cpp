@@ -8,7 +8,9 @@
 #include "robotics_core/msp_serial.hpp"
 
 namespace robotics::flight {
-CleanflightProfile CleanflightProfile::load(const nlohmann::json& record, bool manual) {
+CleanflightProfile CleanflightProfile::load(const nlohmann::json& record, bool manual,
+                                            bool allow_incomplete_manual_evidence) {
+  CleanflightProfile p;
   if (record.at("schema") != 1 || record.at("firmware_family") != "Cleanflight" ||
       record.at("controller_board") != "SPRACINGF3_ACRO")
     throw std::invalid_argument("unsupported Cleanflight commissioning schema/board");
@@ -23,11 +25,14 @@ CleanflightProfile CleanflightProfile::load(const nlohmann::json& record, bool m
          std::string(key) == "imu_axis_scale_bias_test" || std::string(key) == "timing_test" ||
          std::string(key) == "takeoff_landing_clearance_test"))
       continue;
-    if (!record.at("evidence").contains(key) || !record.at("evidence").at(key).is_string() ||
-        record.at("evidence").at(key).get<std::string>().size() < 8)
-      throw std::invalid_argument(std::string("commissioning evidence missing: ") + key);
+    if (!record.contains("evidence") || !record.at("evidence").is_object() ||
+        !record.at("evidence").contains(key) || !record.at("evidence").at(key).is_string() ||
+        record.at("evidence").at(key).get<std::string>().size() < 8) {
+      if (!manual || !allow_incomplete_manual_evidence)
+        throw std::invalid_argument(std::string("commissioning evidence missing: ") + key);
+      p.missing_evidence.emplace_back(key);
+    }
   }
-  CleanflightProfile p;
   p.simulated = record.at("simulated").get<bool>();
   const auto& j = record.at("control");
   if (!manual) {
@@ -215,6 +220,9 @@ CleanflightProfile CleanflightProfile::load(const nlohmann::json& record, bool m
         p.control.neutral[1] != midpoint || p.control.neutral[2] != midpoint)
       throw std::invalid_argument(
           "manual neutral must match RX midpoint and idle throttle must be below mincheck");
+    const auto& motor = p.expected_packets.at(current ? 131 : 114);
+    const std::size_t offset = current ? 0 : 2;
+    p.verification_throttle_limit = motor[offset] | (std::uint16_t(motor[offset + 1]) << 8);
     return p;
   }
   const auto& imu = record.at("imu");

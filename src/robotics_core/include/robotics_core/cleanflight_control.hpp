@@ -48,12 +48,15 @@ struct CleanflightFeedback {
 struct CleanflightProfile {
   CleanflightConfig control;
   bool simulated{};
+  std::vector<std::string> missing_evidence;
+  std::uint16_t verification_throttle_limit{};
   std::map<std::uint8_t, std::vector<std::uint8_t>> expected_packets;
   Vec3 acceleration_scale{}, gyro_scale{}, acceleration_bias{}, gyro_bias{};
   std::array<double, 9> body_from_controller{};
   double acceleration_variance{}, angular_variance{}, attitude_variance{}, timestamp_uncertainty{},
       sample_latency{};
-  static CleanflightProfile load(const nlohmann::json&, bool manual = false);
+  static CleanflightProfile load(const nlohmann::json&, bool manual = false,
+                                 bool allow_incomplete_manual_evidence = false);
 };
 enum class FlightPhase {
   Inhibited,

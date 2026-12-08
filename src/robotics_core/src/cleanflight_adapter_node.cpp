@@ -41,6 +41,9 @@ class CleanflightAdapter final : public rclcpp::Node {
     const auto device = declare_parameter("serial_device", std::string{});
     const int baud = declare_parameter("baud_rate", 115200);
     output_enabled_ = declare_parameter("hardware_output_enabled", false);
+    verification_ = declare_parameter("propeller_free_verification", false);
+    if (verification_ && !manual_)
+      throw std::invalid_argument("propeller-free verification is limited to manual_stabilized");
     simulation_ = declare_parameter("simulation_mode", false);
     ground_source_ = declare_parameter("ground_source", "range");
     ground_max_variance_ = declare_parameter("ground_max_variance_m2", .01);
@@ -53,7 +56,12 @@ class CleanflightAdapter final : public rclcpp::Node {
       throw std::invalid_argument("measured Cleanflight commissioning file required");
     flight::Json data;
     file >> data;
-    profile_ = flight::CleanflightProfile::load(data, manual_);
+    profile_ = flight::CleanflightProfile::load(data, manual_, manual_);
+    if (verification_ && (profile_.verification_throttle_limit < profile_.control.idle_throttle ||
+                          profile_.verification_throttle_limit > 1200))
+      throw std::invalid_argument(
+          "propeller-free verification requires configured FC motor idle between receiver idle and "
+          "1200 us");
     if (profile_.simulated != simulation_ || (profile_.simulated && output_enabled_))
       throw std::invalid_argument("simulated evidence cannot authorize physical actuator output");
     const std::filesystem::path path(device);
@@ -206,8 +214,18 @@ class CleanflightAdapter final : public rclcpp::Node {
   }
 
  private:
+  bool evidence_allows_output() const {
+    return profile_.missing_evidence.empty() || (manual_ && verification_);
+  }
   void request(const std::string& operation) {
     last_operation_ = operation;
+    if (manual_ && !evidence_allows_output() && operation != "EMERGENCY") {
+      operation_accepted_ = false;
+      operation_detail_ =
+          "flight inhibited: complete listed evidence or explicitly select "
+          "propeller_free_verification with propellers removed";
+      return;
+    }
     operation_accepted_ =
         manual_ ? manual_control_->request(operation, steady(), feedback_, &operation_detail_)
                 : control_->request(operation, steady(), observation_, feedback_);
@@ -407,7 +425,12 @@ class CleanflightAdapter final : public rclcpp::Node {
                           : control_->update(t, observation_, feedback_);
     if (t - last_write_ >= .02) {
       last_write_ = t;
-      if (result.channels && (output_enabled_ || simulation_) && feedback_.settings_verified) {
+      if (result.channels && (output_enabled_ || simulation_) && feedback_.settings_verified &&
+          evidence_allows_output()) {
+        if (verification_)
+          (*result.channels)[profile_.control.channel_map[3]] =
+              std::min((*result.channels)[profile_.control.channel_map[3]],
+                       profile_.verification_throttle_limit);
         if (!link_->write_channels(*result.channels))
           request("EMERGENCY");
         else {
@@ -429,7 +452,7 @@ class CleanflightAdapter final : public rclcpp::Node {
         {"backend", "cleanflight_msp"},
         {"simulated", simulation_},
         {"hardware_output_enabled", output_enabled_},
-        {"ready", result.ready && (output_enabled_ || simulation_)},
+        {"ready", result.ready && (output_enabled_ || simulation_) && evidence_allows_output()},
         {"connected", feedback_.connected},
         {"battery_voltage_valid", battery_valid},
         {"battery_voltage_v",
@@ -518,10 +541,32 @@ class CleanflightAdapter final : public rclcpp::Node {
       report["onboard_healthy"] =
           t - power_stamp_ < .5 ? flight::Json(power_healthy_) : flight::Json(nullptr);
       report["autonomous_requirements"] = "not applicable";
-      if (!output_enabled_ && !simulation_) {
+      report["missing_commissioning_evidence"] = profile_.missing_evidence;
+      report["commissioning_complete"] = profile_.missing_evidence.empty();
+      report["propeller_free_verification"] = verification_;
+      report["verification_throttle_limit_us"] =
+          verification_ ? flight::Json(profile_.verification_throttle_limit)
+                        : flight::Json(nullptr);
+      report["flight_authorized"] = output_enabled_ && profile_.missing_evidence.empty() &&
+                                    !verification_ && feedback_.pilot_enabled && result.ready;
+      report["actuator_authority_acquired"] = transmit_time_ > 0;
+      if (!profile_.missing_evidence.empty()) {
         report["blocked_reasons"] =
-            "read-only controller connection: explicitly enable hardware_output_enabled for "
-            "authorized propeller-free verification";
+            "normal flight inhibited: missing commissioning evidence: " +
+            flight::Json(profile_.missing_evidence).dump() +
+            "; reuse actual existing results or perform propeller-free verification";
+      }
+      if (verification_) {
+        report["detail"] =
+            "PROPELLER-FREE VERIFICATION: receiver throttle capped at configured FC motor idle; "
+            "normal flight disabled";
+        report["blocked_reasons"] = "normal flight disabled during propeller-free verification";
+      }
+      if (!output_enabled_ && !simulation_) {
+        report["blocked_reasons"] = "read-only controller connection; missing evidence: " +
+                                    flight::Json(profile_.missing_evidence).dump() +
+                                    "; for bench tests remove propellers and explicitly enable "
+                                    "hardware_output_enabled and propeller_free_verification";
       }
     }
     std_msgs::msg::String m;
@@ -547,6 +592,7 @@ class CleanflightAdapter final : public rclcpp::Node {
   std::map<std::uint8_t, double> verified_;
   int pending_{-1};
   std::uint32_t modes_{};
+  bool verification_{};
   bool output_enabled_{}, simulation_{}, configuration_fault_{}, authorization_live_{},
       power_healthy_{};
   double power_stamp_{-1e9};
@@ -573,12 +619,22 @@ class CleanflightAdapter final : public rclcpp::Node {
 };
 int main(int argc, char** argv) {
   rclcpp::init(argc, argv);
+  std::shared_ptr<CleanflightAdapter> adapter;
   try {
-    rclcpp::spin(std::make_shared<CleanflightAdapter>());
+    adapter = std::make_shared<CleanflightAdapter>();
   } catch (const std::exception& e) {
-    RCLCPP_FATAL(rclcpp::get_logger("cleanflight_adapter"), "%s", e.what());
+    RCLCPP_FATAL(rclcpp::get_logger("cleanflight_adapter"),
+                 "Initialization failed before actuator output: %s", e.what());
     rclcpp::shutdown();
     return 2;
+  }
+  try {
+    rclcpp::spin(adapter);
+  } catch (const std::exception& e) {
+    RCLCPP_FATAL(rclcpp::get_logger("cleanflight_adapter"),
+                 "Runtime failure; controller recovery required: %s", e.what());
+    rclcpp::shutdown();
+    return 3;
   }
   rclcpp::shutdown();
   return 0;

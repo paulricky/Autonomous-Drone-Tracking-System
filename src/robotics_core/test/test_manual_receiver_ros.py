@@ -16,7 +16,7 @@ from robotics_tools.control.protocol import encode, decode
 from robotics_tools.simulation.cleanflight_mock import MockPlant, simulated_profile
 
 
-@pytest.mark.parametrize('fault', ['input_loss', 'network_loss', 'serial_loss', 'emergency'])
+@pytest.mark.parametrize('fault', ['input_loss', 'network_loss', 'serial_loss', 'emergency', 'incomplete_evidence', 'verification'])
 def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
     profile = simulated_profile()
     minimal = json.loads(json.dumps(profile))
@@ -24,14 +24,21 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
     allowed = ('channel_map', 'neutral', 'arm_aux', 'angle_aux', 'arm_on', 'arm_off',
                'angle_on', 'idle_throttle', 'feedback_max_age', 'command_max_age')
     minimal['control'] = {key: minimal['control'][key] for key in allowed}
+    if fault in ('incomplete_evidence', 'verification'):
+        minimal['evidence'] = {}
     record = tmp_path/'receiver.json'; record.write_text(json.dumps(minimal))
     plant = MockPlant(profile)
     master, slave = pty.openpty(); os.set_blocking(master, False)
     stopped = threading.Event(); serial_loss = threading.Event()
     received = []
+    maximum_mock_gap = [0.]
     def controller():
         pending = bytearray()
+        previous = time.monotonic()
         while not stopped.wait(.001):
+            current = time.monotonic()
+            maximum_mock_gap[0] = max(maximum_mock_gap[0], current-previous)
+            previous = current
             try: pending.extend(os.read(master, 4096))
             except BlockingIOError: pass
             for _ in range(32):
@@ -63,7 +70,8 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
     logs = [(tmp_path/name).open('w') for name in ('adapter.log', 'gateway.log')]
     adapter = subprocess.Popen([os.environ['NATIVE_CLEANFLIGHT_EXECUTABLE'], *base,
         '-p', 'simulation_mode:=true', '-p', 'hardware_output_enabled:=false',
-        '-p', 'serial_device:='+os.ttyname(slave), '-p', 'commissioning_file:='+str(record)], stdout=logs[0], stderr=subprocess.STDOUT)
+        '-p', 'serial_device:='+os.ttyname(slave), '-p', 'commissioning_file:='+str(record),
+        '-p', 'propeller_free_verification:='+str(fault == 'verification').lower()], stdout=logs[0], stderr=subprocess.STDOUT)
     gateway = subprocess.Popen([os.environ['NATIVE_OPERATOR_EXECUTABLE'], *base,
         '-p', 'key_file:='+str(key_file), '-p', 'bind_address:=127.0.0.1', '-p', 'port:='+str(port)], stdout=logs[1], stderr=subprocess.STDOUT)
     rclpy.init(); node = rclpy.create_node('manual_observer', namespace=namespace)
@@ -121,7 +129,8 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
             assert gateway.poll() is None, (tmp_path/'gateway.log').read_text()
             spin(.02)
             if predicate(): return
-        raise AssertionError(reports[-1] if reports else 'No native status')
+        raise AssertionError((reports[-1] if reports else 'No native status',
+                              {'maximum_mock_service_gap_s': maximum_mock_gap[0]}))
     try:
         wait(lambda: reports and reports[-1]['identity_verified'] and reports[-1]['connected'])
         assert not received, 'startup must not create receiver authority'
@@ -131,11 +140,34 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
         assert 'REJECTED' in send('PILOT', pilot=[0, 0, 0, 0])['result']
         assert not received
         assert send('ENABLE')['enabled'] is True
+        if fault == 'incomplete_evidence':
+            pilot_stream = [0, 0, 0, 0]
+            wait(lambda: reports[-1].get('missing_commissioning_evidence'))
+            assert not reports[-1]['ready'] and not reports[-1]['commissioning_complete']
+            assert 'technician' in reports[-1]['blocked_reasons']
+            assert reports[-1]['firmware'] is not None, 'read-only firmware telemetry must remain live'
+            assert 'REJECTED' in send('ARM')['result']
+            operation = node.create_publisher(String, 'flight/operator_request', 1)
+            wait(lambda: operation.get_subscription_count() > 0)
+            operation.publish(String(data='ARM'))
+            wait(lambda: reports[-1]['last_operation'] == 'ARM')
+            assert not reports[-1]['operation_accepted'] and not reports[-1]['flight_authorized']
+            assert not received and not plant.armed
+            return
         wait(lambda: send('HEARTBEAT')['status'].get('ready') is True, [0, 0, 0, 0])
         assert reports[-1]['ground'] is None and reports[-1]['localization_valid'] is None
         assert reports[-1]['autonomous_requirements'] == 'not applicable'
         assert send('ARM')['result'].startswith('arm requested')
         wait(lambda: reports[-1]['armed'], [0, 0, 0, 0])
+        if fault == 'verification':
+            wait(lambda: plant.channels[0] == 1650, [.3, -.2, .1, .8])
+            assert plant.channels[3] == profile['control']['idle_throttle']
+            assert reports[-1]['propeller_free_verification']
+            assert not reports[-1]['flight_authorized'] and not reports[-1]['commissioning_complete']
+            wait(lambda: reports[-1]['commanded_pilot'][3] == 0, [0, 0, 0, 0])
+            send('DISARM', ground_confirmed=True)
+            wait(lambda: not reports[-1]['armed'], [0, 0, 0, 0])
+            return
         wait(lambda: plant.channels[0] == 1650 and plant.channels[3] == 1300, [.3, -.2, .1, .3])
         assert plant.channels[1] == 1400 and plant.channels[2] == 1550
         assert plant.channels[4] == 2000 and plant.channels[5] == 2000
@@ -180,3 +212,21 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
         node.destroy_node(); rclpy.shutdown(); client.close()
         os.close(master); os.close(slave)
         for log in logs: log.close()
+
+
+def test_adapter_initialization_failure_is_distinct_and_emits_no_receiver_commands(tmp_path):
+    master, slave = pty.openpty()
+    os.set_blocking(master, False)
+    record = tmp_path/'invalid.json'; record.write_text('{}')
+    try:
+        result = subprocess.run([os.environ['NATIVE_CLEANFLIGHT_EXECUTABLE'], '--ros-args',
+            '-p', 'operating_mode:=manual_stabilized', '-p', 'simulation_mode:=true',
+            '-p', 'hardware_output_enabled:=false', '-p', 'commissioning_file:='+str(record),
+            '-p', 'serial_device:='+os.ttyname(slave)], capture_output=True, text=True, timeout=10)
+        assert result.returncode == 2
+        assert 'Initialization failed before actuator output' in result.stdout+result.stderr
+        try: data = os.read(master, 8192)
+        except BlockingIOError: data = b''
+        assert not data
+    finally:
+        os.close(master); os.close(slave)

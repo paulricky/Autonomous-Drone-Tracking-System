@@ -55,8 +55,33 @@ def test_manual_launch_needs_only_controller_and_key(tmp_path, monkeypatch):
     context = LaunchContext(); context.launch_configurations['config'] = str(config)
     monkeypatch.setattr(module, 'validate_device', lambda path, root: path)
     monkeypatch.setattr(module, 'Node', lambda **values: values)
-    nodes = module.start(context)
+    monkeypatch.setattr(module, 'OnProcessExit', lambda **values: values)
+    monkeypatch.setattr(module, 'RegisterEventHandler', lambda handler: handler)
+    notifications = []
+    monkeypatch.setattr(module, 'notify_supervisor', notifications.append)
+    actions = module.start(context)
+    nodes = actions[:3]
     assert [node['executable'] for node in nodes] == [
         'cleanflight_adapter_node', 'operator_receiver_node', 'onboard_health_node']
     assert all(node['package'] == 'robotics_core' for node in nodes)
     assert nodes[0]['parameters'][1]['operating_mode'] == 'manual_stabilized'
+    assert nodes[0]['parameters'][1]['hardware_output_enabled'] is False
+    assert notifications == [b'R']
+    assert len(actions) == 6
+
+
+def test_manual_initialization_exit_has_distinct_lifecycle_evidence(monkeypatch):
+    from types import SimpleNamespace
+    path = Path(__file__).parents[1]/'launch/manual_stabilized.launch.py'
+    spec = importlib.util.spec_from_file_location('manual_lifecycle', path)
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    events = []
+    monkeypatch.setattr(module, 'notify_supervisor', events.append)
+    assert len(module.component_exited(SimpleNamespace(returncode=2), SimpleNamespace(is_shutdown=False), 'cleanflight_adapter_node')) == 2
+    assert events == [b'I']
+    module.component_exited(SimpleNamespace(returncode=3), SimpleNamespace(is_shutdown=False), 'cleanflight_adapter_node')
+    assert events[-1] == b'F'
+    module.component_exited(SimpleNamespace(returncode=2), SimpleNamespace(is_shutdown=False), 'operator_receiver_node')
+    assert events[-1] == b'F', 'another component exit must not claim the adapter never wrote outputs'
+    module.component_exited(SimpleNamespace(returncode=0), SimpleNamespace(is_shutdown=True), 'cleanflight_adapter_node')
+    assert len(events) == 3

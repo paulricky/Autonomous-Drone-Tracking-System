@@ -394,3 +394,41 @@ TEST(ManualReceiver, ExpiredPilotRejectsArmEvenWithCurrentControllerStatus) {
   ASSERT_TRUE(manual.update(1.2, f).channels);
   EXPECT_EQ((*manual.update(1.2, f).channels)[4], 2000);
 }
+
+TEST(ManualProfile, IncompleteEvidenceIsInspectibleButNeverPassesStrictFlightValidation) {
+  std::ifstream file(CLEANFLIGHT_FIXTURE);
+  nlohmann::json record;
+  file >> record;
+  record["evidence"] = nlohmann::json::object();
+  EXPECT_THROW(CleanflightProfile::load(record), std::invalid_argument);
+  EXPECT_THROW(CleanflightProfile::load(record, false, true), std::invalid_argument);
+  EXPECT_THROW(CleanflightProfile::load(record, true), std::invalid_argument);
+  const auto profile = CleanflightProfile::load(record, true, true);
+  EXPECT_EQ(profile.missing_evidence.size(), 8U);
+  EXPECT_EQ(profile.missing_evidence.front(), "technician");
+  auto broken = record;
+  broken["expected_packets"]["64"] = "0100020304050607";
+  EXPECT_THROW(CleanflightProfile::load(broken, true, true), std::invalid_argument);
+  broken = record;
+  broken["control"]["idle_throttle"] = 1800;
+  EXPECT_THROW(CleanflightProfile::load(broken, true, true), std::invalid_argument);
+
+  // Existing Cleanflight 2.4.1/API 1.39 inventory layout, including AETR and no MSP_MISC.
+  auto& packets = record["expected_packets"];
+  packets["1"] = "000127";
+  packets["3"] = "020401";
+  packets["4"] = "53524633000000020a5350524143494e4746330a5350524143494e47463300";
+  packets["44"] = "006c07dc051a0400750343080213280500000000000000";
+  packets["77"] = packets["77"].get<std::string>() + std::string(60, '0');
+  packets["111"] = packets["111"].get<std::string>() + "646400";
+  packets["32"] = "212a2300000100";
+  packets["131"] = "2e04d007e803";
+  packets["64"] = "0001030204050607";
+  packets["34"] = "0000203001012030";
+  packets.erase("114");
+  record["control"]["channel_map"] = {0, 1, 3, 2, 4, 5, 6, 7};
+  const auto modern = CleanflightProfile::load(record, true, true);
+  EXPECT_EQ(modern.control.channel_map[3], 2);
+  EXPECT_EQ(modern.verification_throttle_limit, 1070);
+  EXPECT_EQ(modern.missing_evidence.size(), 8U);
+}
