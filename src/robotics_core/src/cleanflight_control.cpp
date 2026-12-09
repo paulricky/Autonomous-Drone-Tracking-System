@@ -162,7 +162,8 @@ FlightControlOutput ManualReceiverControl::update(double now, const CleanflightF
   }
   auto logical = config_.neutral;
   for (int i = 0; i < 3; ++i)
-    logical[i] = std::lround(std::clamp(config_.neutral[i] + 500. * pilot_[i], 1000., 2000.));
+    logical[i] = std::lround(std::clamp(
+        config_.neutral[i] + 500. * ((f.armed && arm_requested_) ? pilot_[i] : 0.), 1000., 2000.));
   logical[3] =
       std::lround(config_.idle_throttle +
                   (2000. - config_.idle_throttle) * ((f.armed && arm_requested_) ? pilot_[3] : 0.));

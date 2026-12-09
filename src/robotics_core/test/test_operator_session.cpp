@@ -124,3 +124,26 @@ TEST(ManualSession, AuthModeIsolationTouchdownAndEmergency) {
   session.handle(command("ENABLE"), 2);
   EXPECT_FALSE(session.authorized());
 }
+
+TEST(ManualSession, ArmRejectionReportsReadinessAndNativeControllerRetainsAuthority) {
+  OperatorSession session("", true);
+  Json feedback{{"operating_mode", "manual_stabilized"},
+                {"connected", true},
+                {"identity_verified", true},
+                {"armed", false},
+                {"ready", false},
+                {"blocked_reasons", "independent_recovery_test missing"}};
+  auto command = [](const char* name) {
+    return Json{{"command", name}, {"mode", "manual_stabilized"}};
+  };
+  session.connected(1);
+  session.observe(feedback, 1);
+  session.handle(command("ENABLE"), 1);
+  EXPECT_NE(session.handle(command("ARM"), 1).result.find("independent_recovery_test"),
+            std::string::npos);
+  feedback["ready"] = true;
+  feedback["controller_arming_disable_flags"] = 2048;
+  session.observe(feedback, 1);
+  EXPECT_EQ(session.handle(command("ARM"), 1).operation, "ARM");
+  EXPECT_FALSE(session.response(1)["status"]["armed"].get<bool>());
+}

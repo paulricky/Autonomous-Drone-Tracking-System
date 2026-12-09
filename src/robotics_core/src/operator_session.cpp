@@ -166,6 +166,14 @@ OperatorDecision OperatorSession::handle(const Json& m, double now) {
     }
     if (command == "ARM" && flag("ready") && !flag("armed"))
       return {"arm requested; awaiting controller feedback", "ARM", std::nullopt};
+    if (command == "ARM")
+      return {"REJECTED: " +
+                  (flag("armed")
+                       ? std::string("controller already armed")
+                       : feedback_.value("blocked_reasons",
+                                         std::string("manual controller readiness required"))),
+              {},
+              std::nullopt};
     if (command == "DISARM" && m.value("ground_confirmed", false))
       return {"disarm requested with operator touchdown confirmation", "DISARM_GROUNDED",
               std::nullopt};

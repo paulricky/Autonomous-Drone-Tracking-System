@@ -46,6 +46,34 @@ std::optional<Analog> decode_analog(const Packet& p) {
     return std::nullopt;
   return Analog{p.payload[0], u16(p.payload, 1), u16(p.payload, 3), u16(p.payload, 5)};
 }
+std::vector<std::string> arming_disable_reasons(std::uint32_t flags) {
+  // Cleanflight CLFL_v2.4.1 src/main/fc/runtime_config.h, armingDisableFlags_e.
+  static constexpr const char* names[] = {"NO_GYRO",
+                                          "FAILSAFE",
+                                          "RX_FAILSAFE",
+                                          "BAD_RX_RECOVERY",
+                                          "BOXFAILSAFE",
+                                          "RUNAWAY_TAKEOFF",
+                                          "THROTTLE",
+                                          "ANGLE",
+                                          "BOOT_GRACE_TIME",
+                                          "NOPREARM",
+                                          "LOAD",
+                                          "CALIBRATING",
+                                          "CLI",
+                                          "CMS_MENU",
+                                          "OSD_MENU",
+                                          "BST",
+                                          "MSP",
+                                          "PARALYZE",
+                                          "GPS",
+                                          "ARM_SWITCH"};
+  std::vector<std::string> reasons;
+  for (unsigned bit = 0; bit < 32; ++bit)
+    if (flags & (std::uint32_t{1} << bit))
+      reasons.emplace_back(bit < 20 ? names[bit] : "UNKNOWN_BIT_" + std::to_string(bit));
+  return reasons;
+}
 std::optional<Attitude> decode_attitude(const Packet& p) {
   if (p.error || p.command != kAttitude || p.payload.size() != 6)
     return std::nullopt;

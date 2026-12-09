@@ -60,6 +60,7 @@ struct Analog {
 };
 std::optional<Ident> decode_ident(const Packet&);
 std::optional<Status> decode_status(const Packet&, bool cleanflight_2_4 = false);
+std::vector<std::string> arming_disable_reasons(std::uint32_t flags);
 std::optional<Analog> decode_analog(const Packet&);
 std::vector<std::uint8_t> encode(std::uint8_t command,
                                  const std::vector<std::uint8_t>& payload = {});

@@ -2,6 +2,13 @@
 
 #include "robotics_core/msp.hpp"
 
+TEST(Msp, InstalledArmingDisableReasonsPreserveEveryReportedBit) {
+  using robotics::msp::arming_disable_reasons;
+  EXPECT_TRUE(arming_disable_reasons(0).empty());
+  EXPECT_EQ(arming_disable_reasons((1U << 6) | (1U << 11) | (1U << 19) | (1U << 31)),
+            (std::vector<std::string>{"THROTTLE", "CALIBRATING", "ARM_SWITCH", "UNKNOWN_BIT_31"}));
+}
+
 TEST(Msp, InstalledStatusExtensionRequiresAnExplicitSupportedFirmwareLayout) {
   using namespace robotics::msp;
   Packet packet{kStatus, std::vector<std::uint8_t>(21, 0), false};

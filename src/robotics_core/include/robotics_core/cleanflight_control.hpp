@@ -48,6 +48,7 @@ struct CleanflightFeedback {
 struct CleanflightProfile {
   CleanflightConfig control;
   bool simulated{};
+  std::string recovery_policy, recovery_blocker;
   std::vector<std::string> missing_evidence;
   std::uint16_t verification_throttle_limit{};
   std::map<std::uint8_t, std::vector<std::uint8_t>> expected_packets;

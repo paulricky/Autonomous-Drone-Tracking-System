@@ -166,15 +166,28 @@ CleanflightProfile CleanflightProfile::load(const nlohmann::json& record, bool m
     throw std::invalid_argument("legacy firmware requires the MSP_MISC snapshot");
   if (current && (!p.expected_packets.count(32) || p.expected_packets.at(32).size() != 7 ||
                   !p.expected_packets.count(131) || p.expected_packets.at(131).size() != 6 ||
-                  p.expected_packets.at(32)[5] != 1))
+                  (!manual && p.expected_packets.at(32)[5] != 1)))
     throw std::invalid_argument(
         "Cleanflight 2.4 requires motor bounds and enabled ADC battery monitoring snapshots");
   const auto& failsafe = p.expected_packets.at(75);
-  if (failsafe[0] == 0 || failsafe[1] == 0 || failsafe[4] != 0 || failsafe[7] != 0)
+  const bool timed_landing =
+      failsafe[0] != 0 && failsafe[1] != 0 && failsafe[4] == 0 && failsafe[7] == 0;
+  const bool native_drop = failsafe[0] != 0 && failsafe[4] == 0 && failsafe[7] == 1;
+  p.recovery_policy = timed_landing ? "native_timed_landing"
+                      : native_drop ? "native_drop"
+                                    : "unsupported";
+  if (!manual && !timed_landing)
     throw std::invalid_argument("bounded timed landing failsafe required; KILL/DROP not supported");
+  if (manual && !timed_landing && !native_drop) {
+    p.recovery_blocker =
+        "manual output requires native LAND or DROP with nonzero detection delay and no KILL "
+        "switch; verify serial/process-loss and independent physical recovery";
+    if (!allow_incomplete_manual_evidence)
+      throw std::invalid_argument(p.recovery_blocker);
+  }
   const auto& features = p.expected_packets.at(36);
   if (features.size() != 4 || !(features[1] & 0x40) ||
-      (legacy && (!(features[1] & 1) || !(features[0] & 2))) || (features[0] & 9) ||
+      (legacy && (!(features[1] & 1) || (!manual && !(features[0] & 2)))) || (features[0] & 9) ||
       (features[1] & 0x30) || (current && (features[3] & 2)) ||
       p.expected_packets.at(64).size() != 8)
     throw std::invalid_argument("verified RX_MSP and eight-channel mapping required");

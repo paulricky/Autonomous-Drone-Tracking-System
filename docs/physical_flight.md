@@ -57,7 +57,13 @@ The inventory draft intentionally contains no invented evidence or authorization
 Firmware must match one of the already supported SRF3/CLFL layouts above. For mismatches, use the
 installed firmware's configurator to verify RX_MSP is the sole receiver, eight-channel RX_MAP,
 distinct AUX ARM and ANGLE activation ranges, accelerometer/ANGLE setup, and the previously
-established native timed failsafe and physical recovery configuration. Recapture inventory after
+established native failsafe and physical recovery configuration. Manual mode accepts native
+DROP as well as timed landing; autonomous mode still requires timed landing. DROP stops motors
+and cannot land the aircraft. For DROP, the existing serial/process-loss and independent-recovery
+records must describe the actual installed behavior, containment and independent electrical
+emergency stop. Their availability alone does not establish their tested effectiveness.
+Unsupported recovery settings remain readable but cannot authorize receiver output, including in
+verification mode. No firmware change is required for the installed DROP policy. Recapture inventory after
 intentional changes. Never flash automatically. Live UID/configuration packets must match the
 saved record; ARM/ANGLE are confirmed by STATUS flags, not by command ACKs.
 
@@ -88,6 +94,26 @@ Use the existing `cleanflight_adapter/ros__parameters` in
    and explicitly enabled hand inputs retain the existing mappings. D requires zero throttle and
    explicit touchdown confirmation. Startup never arms or restores a previous session.
 
+For normal physical output, edit only these parameters in the existing persistent
+`deployment_data/config/manual_stabilized.yaml` (or `$ROBOTICS_DATA_DIR/config/manual_stabilized.yaml`):
+
+```yaml
+cleanflight_adapter:
+  ros__parameters:
+    operating_mode: manual_stabilized
+    hardware_output_enabled: true
+    propeller_free_verification: false
+    simulation_mode: false
+    commissioning_file: /var/lib/robotics/config/cleanflight_manual_inventory.json
+```
+
+Retain the actual existing `commissioning_file` if verified records are stored under another name;
+retain all serial, baud, receiver and authentication settings. This is a partial YAML example, not
+a replacement file. The existing inventory must contain the installed AETR mapping, neutral
+1500, throttle 1000, AUX1 ARM/AUX2 ANGLE with activation 1900 inside 1700–2100. Reuse captured
+values and applicable physical results; do not substitute simulator evidence. No source edits
+or verification-mode throttle cap are needed between normal launches.
+
 ```bash
 # Pi, from the updated checkout; existing persistent data is retained:
 bash scripts/pi_deploy.sh build
@@ -107,6 +133,11 @@ fresh input. The Mac connects read-only telemetry automatically in manual mode w
 available; **Connect flight** reconnects after a deliberate disconnect. Press **S** separately to authorize. Missing authorization is resolved by this session workflow; read-only output inhibition
 is resolved only by the explicit YAML setting above. Genuine failures are reported with corrective
 guidance. The autonomous advisory readiness page does not gate this mode.
+After S and the first fresh pilot sample, the receiver stream starts at neutral roll/pitch/yaw,
+minimum throttle, ARM inactive and ANGLE active. A separately requests ARM at zero throttle;
+STATUS establishes whether Cleanflight actually armed. The dashboard reports adapter rejection
+guidance and the installed Cleanflight 2.4.1 arming-disable mask and named reasons (for example
+CALIBRATING, THROTTLE, ANGLE or ARM_SWITCH). Native arming inhibition is never overridden.
 
 On the Intel Mac, using the existing Python 3.11 environment and shared mode-0600 key:
 
@@ -172,9 +203,9 @@ inventory, commissioning, recovery, Raspberry Pi timing or flight result is impl
 
 The implemented packet layouts are pinned to [Cleanflight v1.13.0](https://github.com/cleanflight/cleanflight/tree/v1.13.0), source commit `a77bc76ab655b5b6d5b24e2f23fda56847117e7d`, protocol 0 / API 1.19, variant CLFL, board SRF3. Inventory the actual installed firmware before configuring it; do not flash or change receiver settings automatically. The installed Cleanflight 2.4.1 / API 1.39 / SRF3 layout is also supported and checked against [its tagged MSP source](https://github.com/cleanflight/cleanflight/blob/CLFL_v2.4.1/src/main/interface/msp.c). Its length-prefixed board identity, extended status and battery/motor queries 32/131 replace the retired MISC query. Unknown layouts remain rejected.
 
-The adapter compares exact live UID, firmware, RX_MAP, FEATURE, AUX mode ranges, RX_CONFIG, PID-controller selection, RC_TUNING, RC_DEADBAND, MISC and failsafe snapshots. RX_MSP, the version-appropriate failsafe/battery configuration, distinct AUX ARM and ANGLE ranges and eight mapped channels are required. The older profile retains FAILSAFE/VBAT feature-bit checks; the 2.4 profile checks its ADC battery source instead of obsolete feature bits. Mixed receiver sources and 3D throttle are rejected. ARM/ANGLE/FAILSAFE status bits use the runtime BOXIDS mapping. `MSP_SET_RAW_RC` contains eight bounded channels. Its ACK proves packet acceptance only. Arming/disarming require subsequent STATUS feedback. There is no assumption of barometer, magnetometer, GPS, OFFBOARD, position control, or native takeoff/landing on the Acro.
+The adapter compares exact live UID, firmware, RX_MAP, FEATURE, AUX mode ranges, RX_CONFIG, PID-controller selection, RC_TUNING, RC_DEADBAND, MISC and failsafe snapshots. RX_MSP, the version-appropriate failsafe/battery configuration, distinct AUX ARM and ANGLE ranges and eight mapped channels are required. Autonomous mode retains the older FAILSAFE/VBAT feature checks or the 2.4 ADC battery-source check; manual mode compares battery configuration without requiring a battery sensor. Mixed receiver sources and 3D throttle are rejected. ARM/ANGLE/FAILSAFE status bits use the runtime BOXIDS mapping. `MSP_SET_RAW_RC` contains eight bounded channels. Its ACK proves packet acceptance only. Arming/disarming require subsequent STATUS feedback. There is no assumption of barometer, magnetometer, GPS, OFFBOARD, position control, or native takeoff/landing on the Acro.
 
-The independent recovery evidence must establish the **actual** serial-loss and process-loss response, low-voltage response, operator recovery mechanism and safe response throughout the commissioned envelope. Cleanflight's fixed-throttle timed failsafe is not a position controller, altitude controller, guaranteed landing, or guaranteed independent pilot takeover. If the installed RX_MSP configuration cannot provide the required independent recovery with the fixed hardware, physical authorization remains blocked. An ordinary authenticated Wi-Fi session is not independent recovery evidence.
+The independent recovery evidence must establish the **actual** serial-loss and process-loss response, low-voltage response, operator recovery mechanism and safe response throughout the commissioned envelope. For manual mode, native DROP together with genuinely verified containment and an independent electrical emergency stop is supported using the same existing evidence records. An ordinary authenticated Wi-Fi session is not independent recovery evidence. For autonomous mode, Cleanflight's required fixed-throttle timed failsafe is not a position controller, altitude controller, guaranteed landing, or guaranteed independent pilot takeover. If the installed RX_MSP configuration cannot provide the required recovery for the selected mode with the fixed hardware, physical authorization remains blocked.
 
 ## Measured configuration
 

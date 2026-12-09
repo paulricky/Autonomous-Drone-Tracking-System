@@ -1,24 +1,64 @@
 """Authenticated Mac-to-native-MSP manual flight path against an inert PTY only."""
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import pty
 import socket
+import struct
 import subprocess
 import threading
 import time
 import uuid
 
 import pytest
+import numpy as np
 rclpy = pytest.importorskip('rclpy')
 from std_msgs.msg import String
 from robotics_tools.control.protocol import encode, decode
 from robotics_tools.simulation.cleanflight_mock import MockPlant, simulated_profile
 
 
-@pytest.mark.parametrize('fault', ['input_loss', 'network_loss', 'serial_loss', 'emergency', 'incomplete_evidence', 'verification'])
+class SharedManualPlant(MockPlant):
+    """Keep serial service independent of the ROS client's GIL and callback scheduling."""
+    def __init__(self, profile, context):
+        self._channels = context.Array('d', 8)
+        self._armed = context.Value('b', False)
+        super().__init__(profile)
+
+    @property
+    def channels(self):
+        return np.array(self._channels[:])
+
+    @channels.setter
+    def channels(self, values):
+        self._channels[:] = values
+
+    @property
+    def armed(self):
+        return bool(self._armed.value)
+
+    @armed.setter
+    def armed(self, value):
+        self._armed.value = value
+
+
+@pytest.mark.parametrize('fault', ['input_loss', 'network_loss', 'serial_loss', 'emergency', 'incomplete_evidence', 'verification', 'drop', 'drop_input_loss', 'drop_network_loss', 'drop_serial_loss', 'unsupported_recovery', 'native_arm_rejection'])
 def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
     profile = simulated_profile()
+    modern = fault.startswith('drop') or fault in ('unsupported_recovery', 'native_arm_rejection')
+    if modern:
+        packets = profile['expected_packets']
+        packets.update({'1': '000127', '3': '020401',
+            '4': '53524633000000020a5350524143494e4746330a5350524143494e47463300',
+            '44': '006c07dc051a0400750343080213280500000000000000',
+            '77': packets['77']+'00'*30, '111': packets['111']+'646400',
+            '32': '212a2300000000', '131': '2e04d007e803',
+            '64': '0001030204050607', '34': '0000203001012030',
+            '75': '040ae80300640002' if fault == 'unsupported_recovery' else '040ae80300640001'})
+        packets.pop('114')
+        profile['control'].update(channel_map=[0, 1, 3, 2, 4, 5, 6, 7],
+            arm_on=1900, angle_on=1900, neutral=[1500, 1500, 1500, 1000, 1000, 1900, 1000, 1000])
     minimal = json.loads(json.dumps(profile))
     minimal.pop('imu'); minimal.pop('navigation')
     allowed = ('channel_map', 'neutral', 'arm_aux', 'angle_aux', 'arm_on', 'arm_off',
@@ -27,11 +67,14 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
     if fault in ('incomplete_evidence', 'verification'):
         minimal['evidence'] = {}
     record = tmp_path/'receiver.json'; record.write_text(json.dumps(minimal))
-    plant = MockPlant(profile)
+    context = multiprocessing.get_context('fork')  # Linux PTY fixture; before rclpy.init().
+    manager = context.Manager()
+    plant = SharedManualPlant(profile, context)
+    native_flags = (1 << 11) if fault == 'native_arm_rejection' else 0
     master, slave = pty.openpty(); os.set_blocking(master, False)
-    stopped = threading.Event(); serial_loss = threading.Event()
-    received = []
-    maximum_mock_gap = [0.]
+    stopped = context.Event(); serial_loss = context.Event()
+    received = manager.list()
+    maximum_mock_gap = context.Array('d', [0.])
     def controller():
         pending = bytearray()
         previous = time.monotonic()
@@ -54,13 +97,21 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
                 now = time.monotonic()
                 if command == 200:
                     received.append((now, payload))
+                    if modern:
+                        wire = struct.unpack('<8H', payload)
+                        payload = struct.pack('<8H', *(wire[i] for i in profile['control']['channel_map']))
                     reply = b'' if plant.command(payload, now) else None
+                    if native_flags:
+                        plant.armed = False  # FC refusal, despite transport ACK.
+                elif modern and command == 101:
+                    flags = int(plant.armed) | (2 if plant.channels[5] == 1900 else 0)
+                    reply = struct.pack('<HHHIBHHBBI', 1000, 0, 1, flags, 0, 0, 0, 0, 20, native_flags)
                 else: reply = plant.response(command, now)
                 if reply is None: continue
                 checksum = len(reply) ^ command
                 for value in reply: checksum ^= value
                 os.write(master, b'$M>'+bytes((len(reply), command))+reply+bytes((checksum,)))
-    worker = threading.Thread(target=controller); worker.start()
+    worker = context.Process(target=controller); worker.start()
     key = b'0123456789abcdef0123456789abcdef'
     key_file = tmp_path/'operator.key'; key_file.write_bytes(key); key_file.chmod(0o600)
     reservation = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); reservation.bind(('127.0.0.1', 0))
@@ -140,6 +191,14 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
         assert 'REJECTED' in send('PILOT', pilot=[0, 0, 0, 0])['result']
         assert not received
         assert send('ENABLE')['enabled'] is True
+        if fault == 'unsupported_recovery':
+            pilot_stream = [0, 0, 0, 0]
+            wait(lambda: reports[-1].get('recovery_policy') == 'unsupported')
+            assert not reports[-1]['ready'] and not reports[-1]['recovery_policy_accepted']
+            assert reports[-1]['firmware'] == [2, 4, 1]
+            assert 'manual output requires' in send('ARM')['result']
+            assert not received and not plant.armed
+            return
         if fault == 'incomplete_evidence':
             pilot_stream = [0, 0, 0, 0]
             wait(lambda: reports[-1].get('missing_commissioning_evidence'))
@@ -155,6 +214,53 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
             assert not received and not plant.armed
             return
         wait(lambda: send('HEARTBEAT')['status'].get('ready') is True, [0, 0, 0, 0])
+        if modern:
+            assert reports[-1]['recovery_policy'] == 'native_drop'
+            assert list(struct.unpack('<8H', received[0][1])) == [1500, 1500, 1000, 1500, 1000, 1900, 1000, 1000]
+            assert not plant.armed
+            assert send('ARM')['result'].startswith('arm requested')
+            if fault == 'native_arm_rejection':
+                # Drain pilot ACKs while waiting for the ARM timeout, as the Mac worker does.
+                wait(lambda: send('HEARTBEAT')['status'].get('emergency') is True, [0, 0, 0, 0])
+                assert not reports[-1]['armed'] and not reports[-1]['receiver_transmitting']
+                assert reports[-1]['controller_arming_disable_reasons'] == ['CALIBRATING']
+                assert 'CALIBRATING' in reports[-1]['operation_guidance']
+                assert 'CALIBRATING' in send('ARM')['result']
+                return
+            wait(lambda: reports[-1]['armed'], [0, 0, 0, 0])
+            wait(lambda: plant.channels[3] == 1300, [.3, -.2, .1, .3])
+            assert list(plant.channels[:3]) == [1650, 1400, 1550]
+            assert plant.channels[4] == plant.channels[5] == 1900
+            assert list(struct.unpack('<8H', received[-1][1])) == [1650, 1400, 1300, 1550, 1900, 1900, 1000, 1000]
+            assert not reports[-1]['propeller_free_verification']
+            assert reports[-1]['commissioning_complete']
+            assert 'REJECTED' in send('DISARM')['result']
+            wait(lambda: plant.channels[3] == 1000, [0, 0, 0, 0])
+            send('DISARM', ground_confirmed=True)
+            wait(lambda: not reports[-1]['armed'], [0, 0, 0, 0])
+            assert send('ARM')['result'].startswith('arm requested')
+            wait(lambda: reports[-1]['armed'], [0, 0, 0, 0])
+            wait(lambda: plant.channels[3] == 1300, [0, 0, 0, .3])
+            if fault in ('drop_input_loss', 'drop_network_loss'):
+                pilot_stream = None
+            elif fault == 'drop_serial_loss':
+                serial_loss.set()
+            else:
+                send('EMERGENCY')
+            if fault == 'drop_input_loss':
+                start = time.monotonic()
+                while time.monotonic()-start < .9:
+                    send('HEARTBEAT'); spin(.02)
+            wait(lambda: reports[-1]['emergency'] and not reports[-1]['receiver_transmitting'])
+            count = len(received)
+            pilot_stream = None
+            serial_loss.clear()
+            plant.armed = False
+            wait(lambda: reports[-1]['connected'] and not reports[-1]['armed'])
+            send('HELLO'); send('ENABLE'); send('PILOT', pilot=[0, 0, 0, 0]); send('ARM')
+            spin(.2)
+            assert len(received) == count and not plant.armed
+            return
         assert reports[-1]['ground'] is None and reports[-1]['localization_valid'] is None
         assert reports[-1]['autonomous_requirements'] == 'not applicable'
         assert send('ARM')['result'].startswith('arm requested')
@@ -212,6 +318,7 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
         node.destroy_node(); rclpy.shutdown(); client.close()
         os.close(master); os.close(slave)
         for log in logs: log.close()
+        manager.shutdown()
 
 
 def test_adapter_initialization_failure_is_distinct_and_emits_no_receiver_commands(tmp_path):

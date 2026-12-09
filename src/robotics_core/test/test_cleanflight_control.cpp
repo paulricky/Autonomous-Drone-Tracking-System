@@ -379,6 +379,45 @@ TEST(ManualReceiver, RearmAfterConfirmedRequestedDisarmBeforeNextControlTick) {
   EXPECT_EQ((*output.channels)[4], 2000);
 }
 
+TEST(ManualReceiver, InitialAuthorizedStreamIsNeutralEvenWithNonzeroPilotInput) {
+  const auto config = laboratory_config();
+  ManualReceiverControl manual(config);
+  CleanflightFeedback f;
+  f.connected = f.identity_verified = f.settings_verified = f.pilot_enabled = true;
+  f.stamp = 1;
+  ASSERT_TRUE(manual.pilot({.8, -.5, .3, .7}, 1));
+  const auto result = manual.update(1, f);
+  ASSERT_TRUE(result.channels);
+  for (int i = 0; i < 3; ++i)
+    EXPECT_EQ((*result.channels)[i], config.neutral[i]);
+  EXPECT_EQ((*result.channels)[3], config.idle_throttle);
+  EXPECT_EQ((*result.channels)[4], config.arm_off);
+  EXPECT_EQ((*result.channels)[5], config.angle_on);
+  EXPECT_FALSE(manual.request("ARM", 1, f));
+}
+
+TEST(ManualProfile, DropIsManualOnlyAndUnsupportedRecoveryRemainsReadOnly) {
+  std::ifstream file(CLEANFLIGHT_FIXTURE);
+  nlohmann::json record;
+  file >> record;
+  record["expected_packets"]["75"] = "040ae80300640001";
+  EXPECT_THROW(CleanflightProfile::load(record), std::invalid_argument);
+  const auto manual = CleanflightProfile::load(record, true);
+  EXPECT_EQ(manual.recovery_policy, "native_drop");
+  EXPECT_TRUE(manual.recovery_blocker.empty());
+  record["evidence"].erase("independent_recovery_test");
+  EXPECT_THROW(CleanflightProfile::load(record, true), std::invalid_argument);
+  EXPECT_EQ(CleanflightProfile::load(record, true, true).missing_evidence,
+            (std::vector<std::string>{"independent_recovery_test"}));
+  for (const auto* unsupported : {"000ae80300640001", "040ae80301640001", "040ae80300640002"}) {
+    record["expected_packets"]["75"] = unsupported;
+    const auto diagnostic = CleanflightProfile::load(record, true, true);
+    EXPECT_EQ(diagnostic.recovery_policy, "unsupported");
+    EXPECT_FALSE(diagnostic.recovery_blocker.empty());
+    EXPECT_THROW(CleanflightProfile::load(record, true), std::invalid_argument);
+  }
+}
+
 TEST(ManualReceiver, ExpiredPilotRejectsArmEvenWithCurrentControllerStatus) {
   ManualReceiverControl manual(laboratory_config());
   CleanflightFeedback f;

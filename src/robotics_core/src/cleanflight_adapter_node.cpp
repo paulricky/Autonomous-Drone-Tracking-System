@@ -215,15 +215,17 @@ class CleanflightAdapter final : public rclcpp::Node {
 
  private:
   bool evidence_allows_output() const {
-    return profile_.missing_evidence.empty() || (manual_ && verification_);
+    return profile_.recovery_blocker.empty() &&
+           (profile_.missing_evidence.empty() || (manual_ && verification_));
   }
   void request(const std::string& operation) {
     last_operation_ = operation;
     if (manual_ && !evidence_allows_output() && operation != "EMERGENCY") {
       operation_accepted_ = false;
-      operation_detail_ =
-          "flight inhibited: complete listed evidence or explicitly select "
-          "propeller_free_verification with propellers removed";
+      operation_detail_ = !profile_.recovery_blocker.empty()
+                              ? profile_.recovery_blocker
+                              : "flight inhibited: complete listed evidence or explicitly select "
+                                "propeller_free_verification with propellers removed";
       return;
     }
     operation_accepted_ =
@@ -506,6 +508,11 @@ class CleanflightAdapter final : public rclcpp::Node {
       report["operating_mode"] = "manual_stabilized";
       report["mode"] = "manual_stabilized";
       report["angle_mode"] = feedback_.angle_mode;
+      const auto arming_reasons = msp::arming_disable_reasons(arming_disable_flags_);
+      report["controller_arming_disable_reasons"] =
+          feedback_.connected && profile_.expected_packets.at(1)[2] == 39
+              ? flight::Json(arming_reasons)
+              : flight::Json(nullptr);
       report["ground"] = nullptr;
       report["airborne"] = nullptr;
       report["ground_source"] = "operator touchdown confirmation only";
@@ -541,6 +548,8 @@ class CleanflightAdapter final : public rclcpp::Node {
       report["onboard_healthy"] =
           t - power_stamp_ < .5 ? flight::Json(power_healthy_) : flight::Json(nullptr);
       report["autonomous_requirements"] = "not applicable";
+      report["recovery_policy"] = profile_.recovery_policy;
+      report["recovery_policy_accepted"] = profile_.recovery_blocker.empty();
       report["missing_commissioning_evidence"] = profile_.missing_evidence;
       report["commissioning_complete"] = profile_.missing_evidence.empty();
       report["propeller_free_verification"] = verification_;
@@ -548,7 +557,8 @@ class CleanflightAdapter final : public rclcpp::Node {
           verification_ ? flight::Json(profile_.verification_throttle_limit)
                         : flight::Json(nullptr);
       report["flight_authorized"] = output_enabled_ && profile_.missing_evidence.empty() &&
-                                    !verification_ && feedback_.pilot_enabled && result.ready;
+                                    profile_.recovery_blocker.empty() && !verification_ &&
+                                    feedback_.pilot_enabled && result.ready;
       report["actuator_authority_acquired"] = transmit_time_ > 0;
       if (!profile_.missing_evidence.empty()) {
         report["blocked_reasons"] =
@@ -562,11 +572,22 @@ class CleanflightAdapter final : public rclcpp::Node {
             "normal flight disabled";
         report["blocked_reasons"] = "normal flight disabled during propeller-free verification";
       }
+      if (!profile_.recovery_blocker.empty())
+        report["blocked_reasons"] = profile_.recovery_blocker;
       if (!output_enabled_ && !simulation_) {
         report["blocked_reasons"] = "read-only controller connection; missing evidence: " +
                                     flight::Json(profile_.missing_evidence).dump() +
                                     "; for bench tests remove propellers and explicitly enable "
                                     "hardware_output_enabled and propeller_free_verification";
+      }
+      if (feedback_.connected && !feedback_.armed && !arming_reasons.empty()) {
+        const auto native_reason =
+            "Cleanflight arming disabled: " + flight::Json(arming_reasons).dump();
+        report["blocked_reasons"] =
+            report["blocked_reasons"].get<std::string>() + "; " + native_reason;
+        if (last_operation_ == "ARM")
+          report["operation_guidance"] =
+              native_reason + "; " + (operation_accepted_ ? result.detail : operation_detail_);
       }
     }
     std_msgs::msg::String m;
