@@ -186,6 +186,8 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
         wait(lambda: reports and reports[-1]['identity_verified'] and reports[-1]['connected'])
         assert not received, 'startup must not create receiver authority'
         assert acceleration.get_subscription_count() == 0
+        # The adapter can become ready before the separately started UDP gateway binds.
+        wait(lambda: node.count_subscribers('flight/status') >= 2)
         send('HELLO')
         wait(lambda: send('HEARTBEAT')['status'].get('identity_verified') is True)
         assert 'REJECTED' in send('PILOT', pilot=[0, 0, 0, 0])['result']
@@ -266,12 +268,17 @@ def test_manual_gateway_receiver_without_any_autonomous_nodes(tmp_path, fault):
         assert send('ARM')['result'].startswith('arm requested')
         wait(lambda: reports[-1]['armed'], [0, 0, 0, 0])
         if fault == 'verification':
-            wait(lambda: plant.channels[0] == 1650, [.3, -.2, .1, .8])
+            # Receiver writes can precede telemetry. Observe the adapter consuming the
+            # nonzero sample so the later zero check cannot match cached startup telemetry.
+            wait(lambda: plant.channels[0] == 1650 and
+                 reports[-1]['commanded_pilot'] == [.3, -.2, .1, .8], [.3, -.2, .1, .8])
             assert plant.channels[3] == profile['control']['idle_throttle']
             assert reports[-1]['propeller_free_verification']
             assert not reports[-1]['flight_authorized'] and not reports[-1]['commissioning_complete']
             wait(lambda: reports[-1]['commanded_pilot'][3] == 0, [0, 0, 0, 0])
             send('DISARM', ground_confirmed=True)
+            wait(lambda: reports[-1]['last_operation'] == 'DISARM_GROUNDED' and
+                 reports[-1]['operation_accepted'], [0, 0, 0, 0])
             wait(lambda: not reports[-1]['armed'], [0, 0, 0, 0])
             return
         wait(lambda: plant.channels[0] == 1650 and plant.channels[3] == 1300, [.3, -.2, .1, .3])
